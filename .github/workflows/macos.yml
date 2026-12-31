@@ -1,0 +1,63 @@
+name: macOS CLI
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  explicit:
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      CARGO_BUILD_TARGET: aarch64-apple-darwin
+      CARGO_TERM_COLOR: never
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      RUSTUP_TOOLCHAIN: "1.90.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install 1.90.0 --profile minimal --component rustfmt --component clippy --target "$CARGO_BUILD_TARGET"
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+      - name: Check source
+        run: |
+          cargo fmt --all -- --check
+          rustfmt --edition 2024 --check src/capture/macos.rs
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Build an ad-hoc signed local test package
+        run: |
+          bash scripts/build-macos.sh
+          cd dist
+          shasum -a 256 -c *.tar.gz.sha256
+          tar xzf *.tar.gz
+          cd atomhop-*/
+          shasum -a 256 -c SHA256SUMS
+          codesign --verify --strict atomhop
+      - name: Test under the loopback guard
+        run: |
+          set -euo pipefail
+          test_bin=$(cargo test --locked --release --no-run --message-format=json |
+            python3 -c 'import json,sys
+          items = (json.loads(line) for line in sys.stdin)
+          print(next(t["executable"] for t in items if t.get("executable") and t["target"]["name"] == "atomhop" and t["profile"]["test"]))')
+          python3 tests/macos/guard.py watchdog
+          python3 tests/macos/guard.py cli --cli dist/atomhop-*/atomhop --test "$test_bin"
+          reference=$(python3 tests/fixtures/ci_server.py)
+          for mode in ordinary h2 h3; do
+            python3 tests/macos/guard.py "$mode" --cli dist/atomhop-*/atomhop --test "$test_bin" \
+              --reference "$reference" --count 5 --timeout 150
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64-explicit-test
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 14

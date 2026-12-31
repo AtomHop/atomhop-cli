@@ -1,0 +1,63 @@
+name: Linux CLI
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-musl
+      CARGO_TERM_COLOR: never
+      RUSTUP_TOOLCHAIN: "1.90.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+          rustup toolchain install 1.90.0 --profile minimal --component rustfmt --component clippy --target "$CARGO_BUILD_TARGET"
+      - name: Check source
+        run: |
+          cargo fmt --all -- --check
+          rustfmt --edition 2021 --check crates/h3-compat/src/lib.rs
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      - name: Check independent protocol interop on loopback
+        run: |
+          set -euo pipefail
+          reference=$(python3 tests/fixtures/ci_server.py)
+          test_bin=$(cargo test --locked --no-run --message-format=json |
+            python3 -c 'import json,sys
+          items = (json.loads(line) for line in sys.stdin)
+          print(next(t["executable"] for t in items if t.get("executable") and t["target"]["name"] == "atomhop" and t["profile"]["test"]))')
+          python3 tests/linux/ci_interop.py "$test_bin" "$reference"
+      - name: Build an unsigned Linux test package
+        run: |
+          bash scripts/build-linux.sh
+          cd dist
+          sha256sum --check *.tar.gz.sha256
+          tar xzf *.tar.gz
+          cd atomhop-*/
+          sha256sum --check SHA256SUMS
+          ./atomhop version
+          for cfg in examples/*.yaml; do ./atomhop check -c "$cfg"; done
+          python3 ../../tests/linux/boundaries.py "$PWD/atomhop"
+          python3 ../../tests/linux/cli.py "$PWD/atomhop"
+          python3 ../../tests/linux/install.py "$PWD"
+          python3 ../../tests/linux/trojan_wire.py "$PWD/atomhop"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-x86_64-test
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 14
