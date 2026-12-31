@@ -1,0 +1,16 @@
+mixed-port: 7897
+allow-lan: false
+mode: rule
+proxies:
+  - { name: A, type: trojan, server: node-a.example, port: 443, password: "REPLACE_ME", sni: node-a.example }
+proxy-groups:
+  - { name: PROXY, type: select, proxies: [A, REJECT] }
+rules:
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR6,::1/128,DIRECT,no-resolve
+  - DOMAIN-SUFFIX,example.invalid,REJECT
+  - MATCH,PROXY
+atomhop:
+  capture: { mode: explicit }
+  selection: { group: PROXY, mode: auto }
+  warp: { mode: auto }

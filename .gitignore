@@ -1,0 +1,16 @@
+/target
+/.state
+/.env*
+/private
+*.key
+*.pem
+*.log
+*.pid
+*.sock
+*.pcap
+*.pcapng
+*.local.*
+.DS_Store
+/dist
+__pycache__/
+*.pyc

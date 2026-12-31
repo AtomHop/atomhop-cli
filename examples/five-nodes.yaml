@@ -1,0 +1,66 @@
+# These .example hosts, UUIDs, public key and passwords are placeholders.
+# Make a private copy and replace every value with your own server settings.
+mixed-port: 7897
+allow-lan: false
+mode: rule
+proxies:
+  - name: Reality
+    type: vless
+    server: vless.example
+    port: 443
+    network: tcp
+    tls: true
+    servername: handshake.example
+    uuid: "00000000-0000-4000-8000-000000000001"
+    reality-opts:
+      public-key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+      short-id: "0102030405060708"
+    flow: xtls-rprx-vision
+    udp: true
+  - name: Quic
+    type: hysteria2
+    server: hy2.example
+    sni: hy2.example
+    port: 443
+    password: "REPLACE_HY2_PASSWORD"
+    udp: true
+  - name: Pooled
+    type: anytls
+    server: anytls.example
+    sni: anytls.example
+    port: 443
+    password: "REPLACE_ANYTLS_PASSWORD"
+    udp: true
+  - name: Stream
+    type: trojan
+    server: trojan.example
+    sni: trojan.example
+    port: 443
+    password: "REPLACE_TROJAN_PASSWORD"
+    udp: true
+  - name: Socket
+    type: vmess
+    server: vmess.example
+    port: 443
+    uuid: "00000000-0000-4000-8000-000000000005"
+    alterId: 0
+    cipher: auto
+    tls: true
+    servername: vmess.example
+    network: ws
+    ws-opts:
+      path: /stream
+      headers: {Host: vmess.example}
+    udp: true
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [Reality, Quic, Pooled, Stream, Socket, REJECT]
+rules:
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR6,::1/128,DIRECT,no-resolve
+  - MATCH,PROXY
+atomhop:
+  capture: {mode: explicit}
+  selection: {group: PROXY, mode: auto}
+  warp: {mode: "off"}

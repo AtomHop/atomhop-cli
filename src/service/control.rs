@@ -1,0 +1,176 @@
+use super::{
+    App, Arc, Context, Duration, Relaxed, Result, State, Value, ensure, json, mpsc, oneshot, watch,
+};
+use crate::error;
+use serde::{Deserialize, Serialize};
+const SCHEMA: u8 = 1;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    schema: u8,
+    client: String,
+    command: Command,
+}
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Command {
+    Status,
+    Stop,
+    Reload,
+    Use { node: String, warp: bool },
+}
+
+pub struct Task {
+    pub command: Command,
+    pub epoch: u64,
+    pub reply: oneshot::Sender<Result<()>>,
+}
+
+pub fn bind(state: &State) -> Result<UnixListener> {
+    let path = state.path("control.sock");
+    if let Ok(m) = std::fs::symlink_metadata(&path) {
+        ensure!(m.file_type().is_socket(), "unsafe control path");
+        std::fs::remove_file(&path)?;
+    }
+    let listener = UnixListener::bind(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+async fn read<R: tokio::io::AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
+    input: R,
+    limit: u64,
+) -> Result<T> {
+    let mut bytes = Vec::new();
+    BufReader::new(input.take(limit))
+        .read_until(b'\n', &mut bytes)
+        .await?;
+    ensure!(bytes.last() == Some(&b'\n'), "control frame too long");
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid control frame"))
+}
+async fn write<W: tokio::io::AsyncWrite + Unpin, T: Serialize>(mut out: W, data: T) -> Result<()> {
+    let mut frame = serde_json::to_vec(&data)?;
+    frame.push(b'\n');
+    out.write_all(&frame).await?;
+    Ok(())
+}
+async fn client(
+    mut socket: UnixStream,
+    app: Arc<App>,
+    tx: mpsc::Sender<Task>,
+    stop: watch::Sender<bool>,
+) -> Result<()> {
+    ensure!(
+        socket.peer_cred()?.uid() == unsafe { libc::geteuid() },
+        "unauthorized control peer"
+    );
+    let request: Request = timeout(Duration::from_secs(3), read(&mut socket, 4096)).await??;
+    if request.schema != SCHEMA || request.client != VERSION {
+        write(
+            &mut socket,
+            json!({"error":"controller version mismatch","code":error::UNSUPPORTED}),
+        )
+        .await?;
+        return Ok(());
+    }
+    let command = request.command;
+    let stopping = matches!(command, Command::Stop);
+    let data = match command {
+        Command::Status => app.status(),
+        Command::Stop => json!({"service":"stopping"}),
+        _ => {
+            let (reply, rx) = oneshot::channel();
+            let slot = tx.try_reserve().context("controller busy")?;
+            let epoch = app.epoch.fetch_add(1, Relaxed) + 1;
+            slot.send(Task {
+                command,
+                epoch,
+                reply,
+            });
+            match rx.await? {
+                Ok(()) => app.status(),
+                Err(e) => json!({"error":e.to_string(),"code":error::classify(&e)}),
+            }
+        }
+    };
+    write(&mut socket, &data).await?;
+    if stopping {
+        let _ = stop.send(true);
+    }
+    Ok(())
+}
+pub async fn listen(
+    listener: UnixListener,
+    app: Arc<App>,
+    tx: mpsc::Sender<Task>,
+    stop: watch::Sender<bool>,
+) {
+    let permits = Arc::new(tokio::sync::Semaphore::new(32));
+    loop {
+        let Ok((socket, _)) = listener.accept().await else {
+            break;
+        };
+        let Ok(p) = permits.clone().try_acquire_owned() else {
+            continue;
+        };
+        let (a, t, s) = (app.clone(), tx.clone(), stop.clone());
+        tokio::spawn(async move {
+            let _p = p;
+            let _ = client(socket, a, t, s).await;
+        });
+    }
+}
+pub async fn send(state: &State, command: Command) -> Result<Value> {
+    let mut socket = UnixStream::connect(state.path("control.sock"))
+        .await
+        .context("AtomHop is not running")?;
+    ensure!(
+        socket.peer_cred()?.uid() == unsafe { libc::geteuid() },
+        "wrong daemon user"
+    );
+    let stopping = matches!(command, Command::Stop);
+    write(
+        &mut socket,
+        Request {
+            schema: SCHEMA,
+            client: VERSION.into(),
+            command,
+        },
+    )
+    .await?;
+    let value: Value = timeout(Duration::from_secs(65), read(&mut socket, 262144)).await??;
+    if let Some(s) = value["error"].as_str() {
+        let code = value["code"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .filter(|c| *c > 0)
+            .unwrap_or(error::GENERAL);
+        return Err(error::message(code, s));
+    }
+    if stopping {
+        timeout(Duration::from_secs(8), async {
+            loop {
+                if state.lock("instance.lock").is_ok() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .context("timeout waiting for service shutdown")?;
+        return Ok(json!({"service":"stopped"}));
+    }
+    ensure!(
+        value["schema"] == SCHEMA && value["version"] == VERSION,
+        "unexpected service version"
+    );
+    Ok(value)
+}

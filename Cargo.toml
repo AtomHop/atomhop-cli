@@ -1,0 +1,63 @@
+[package]
+name = "atomhop"
+version = "0.1.0-alpha.1"
+description = "A native, TUN-free network layer for AI agents"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4.5", features = ["derive"] }
+futures-util = { version = "0.3", features = ["sink"] }
+h2 = "0.4"
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+http = "1"
+ipnet = "2"
+libc = "0.2"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn-proto = { version="0.11", default-features=false, features=["rustls-ring"] }
+
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls","json","stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring","std","tls12"] }
+reality-rustls = { package="rustls", git="https://github.com/cfal/rustls", rev="6703a28b844bfe36708a2f65f92f58856d2ddea7", default-features=false, features=["ring","std","tls12"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+smoltcp = { version = "0.12", default-features = false, features = ["std","medium-ip","proto-ipv4","proto-ipv6","proto-ipv4-fragmentation","reassembly-buffer-size-4096","socket-tcp","socket-udp"] }
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring","tls12"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+uuid = { version = "1", features = ["v4"] }
+webpki-roots = "1"
+aes = "0.8"
+aes-gcm = "0.10"
+blake2 = "0.10"
+crc32fast = "1"
+hkdf = "0.12"
+hmac = "0.12"
+md-5 = "0.10"
+p256 = { version = "0.13", features = ["ecdsa","pkcs8"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+ring = "0.17"
+sha2 = "0.10"
+time = { version = "0.3", features = ["formatting"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+x509-parser = "0.17"
+zeroize = "1"
+fs2 = "0.4"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 8
+
+
+[patch.crates-io]
+h3 = { path = "crates/h3-compat" }

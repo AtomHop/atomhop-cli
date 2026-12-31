@@ -1,0 +1,12 @@
+proxies:
+  - {name: q, type: HY2, server: q.example, port: "00443", password: "00045", udp: 'YES', skip-cert-verify: '0', sni: null}
+  - not-a-map
+  - {name: bad, type: trojan, server: t.example, port: true, password: demo}
+  - {name: v, type: vmess, server: m.example, port: 443, uuid: 8c02caa2-bcd4-49bc-9e00-f0b939c65c2c, cipher: auto, alterId: 0}
+  - {name: ignored, type: unsupported}
+  - {name: f, type: vless, server: v.example, port: 443, uuid: 8c02caa2-bcd4-49bc-9e00-f0b939c65c2c, flow: [redacted-fixture]}
+  - {name: a, type: AnyTLS, server: a.example, port: 443, password: 'false', tls: 'on'}
+  - {name: z, type: anytls, server: a.example, port: 443, password: null}
+  - {name: w, type: vless, server: w.example, port: '443', uuid: 8c02caa2-bcd4-49bc-9e00-f0b939c65c2c, flow: ~, network: ws, ws-opts: {path: /stream, max-early-data: null, headers: {X-Demo: 'false'}}}
+  - {name: x, type: trojan, server: t.example, port: 443, password: demo, skip-cert-verify: not-a-boolean}
+  - {name: t, type: trojan, server: t.example, port: 443, password: "YES"}

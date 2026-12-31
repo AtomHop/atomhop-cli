@@ -1,0 +1,33 @@
+# Review the UID on the target host before enabling transparent capture.
+mixed-port: 7897
+allow-lan: false
+mode: rule
+proxies:
+  - name: A
+    type: trojan
+    server: node-a.example
+    port: 443
+    password: "REPLACE_ME"
+    sni: node-a.example
+    udp: true
+proxy-groups:
+  - {name: PROXY, type: select, proxies: [A, REJECT]}
+rules:
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR6,::1/128,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
+  - IP-CIDR6,fc00::/7,DIRECT,no-resolve
+  - IP-CIDR6,fe80::/10,DIRECT,no-resolve
+  - MATCH,PROXY
+atomhop:
+  capture:
+    mode: transparent
+    include:
+      - {platform: linux, uid: 19001}
+      # Or specify the exact cgroup of a running service.
+      # - {platform: linux, cgroup: /sys/fs/cgroup/system.slice/example.service}
+  selection: {group: PROXY, mode: auto}
+  warp: {mode: auto}
