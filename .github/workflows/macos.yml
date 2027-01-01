@@ -47,7 +47,8 @@ jobs:
           test_bin=$(cargo test --locked --release --no-run --message-format=json |
             python3 -c 'import json,sys
           items = (json.loads(line) for line in sys.stdin)
-          print(next(t["executable"] for t in items if t.get("executable") and t["target"]["name"] == "atomhop" and t["profile"]["test"]))')
+          binary, = [t["executable"] for t in items if t.get("executable") and t["target"]["name"] == "atomhop" and t["profile"]["test"]]
+          print(binary)')
           python3 tests/macos/guard.py watchdog
           python3 tests/macos/guard.py cli --cli dist/atomhop-*/atomhop --test "$test_bin" --parser dist/parser/profile-check
           python3 tests/macos/guard.py perf --cli dist/atomhop-*/atomhop --count 20
