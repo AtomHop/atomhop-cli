@@ -68,6 +68,11 @@ def check_cli():
          "port": 9, "password": "fixture-only"}], "rules": ["MATCH,REJECT"],
         "atomhop": {"warp": {"mode": "off"}, "capture": {"mode": "explicit"}}}
     cfg.write_text(json.dumps(conf))
+    prefix = root / "overwrite.yaml"
+    prefix.write_text("rules:\n  - DOMAIN,docs.example.com,PROXY\n  - MATCH,DIRECT\n")
+    assert "valid=1" in run(cli, "check", "-c", cfg, "--overwrite", prefix)
+    prefix.write_text("rules:\n  - DOMAIN,secret.example,UNSUPPORTED\n")
+    run(cli, "check", "-c", cfg, "--overwrite", prefix, expected=2)
     status = run(cli, "doctor", "-c", cfg)
     assert "backend=explicit-only" in status and "provider=external" in status
     # A piped string must never enroll. The command gets no consent flag.

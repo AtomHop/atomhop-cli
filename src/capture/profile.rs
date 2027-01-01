@@ -46,6 +46,7 @@ pub fn validate_targets(targets: &[String]) -> Result<()> {
             ![
                 "io.atomhop.",
                 "com.apple.",
+                "com.cisco.",
                 "com.interceptsuite.",
                 "com.mplab.dihomo"
             ]
@@ -69,6 +70,8 @@ pub fn validate_targets(targets: &[String]) -> Result<()> {
                             | "svchost"
                             | "launchd"
                             | "configd"
+                            | "vpnagentd"
+                            | "vpnui"
                             | "mdnsresponder"
                             | "warp-svc"
                             | "usque"
@@ -115,7 +118,11 @@ impl Plan {
         let mut rules = vec![
             rule(
                 "Provider",
-                "io.atomhop.desktop;AtomHop;com.interceptsuite.ProxyBridge;ProxyBridge",
+                concat!(
+                    "io.atomhop.desktop;AtomHop;com.interceptsuite.ProxyBridge;ProxyBridge;",
+                    "com.cisco.*;/Applications/Cisco/*;/opt/cisco/*;vpnagentd;vpnui;",
+                    "mDNSResponder*;nesessionmanager;neagent"
+                ),
                 "*",
                 "BOTH",
                 "DIRECT",

@@ -632,6 +632,8 @@ impl Engine {
             }
             Command::Reload => {
                 let c = Config::read(&self.app.file)?;
+                next.overwrite =
+                    Arc::new(super::Overwrite::read(self.app.overwrite_file.as_deref())?);
                 let old = &next.gateway.cfg;
                 ensure!(
                     c.port == old.port && c.capture == old.capture && c.warp == old.warp,

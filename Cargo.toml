@@ -1,6 +1,6 @@
 [package]
 name = "atomhop"
-version = "0.1.0-alpha.8"
+version = "0.1.0-alpha.9"
 description = "A native, TUN-free network layer for AI agents"
 edition = "2024"
 rust-version = "1.90"

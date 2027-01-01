@@ -1,4 +1,7 @@
+#[cfg(target_os = "macos")]
+mod cisco;
 mod control;
+use crate::config::overwrite::Overwrite;
 #[cfg(all(target_os = "macos", any(not(feature = "cli"), test)))]
 pub mod desktop;
 mod driver;
@@ -44,6 +47,9 @@ pub struct Route {
 }
 
 impl Route {
+    pub(crate) fn proxied(&self) -> bool {
+        self.path.is_some()
+    }
     pub async fn tcp(&self, target: &Target) -> Result<BoxIo> {
         match self.path {
             Some(path) => self.gateway.tcp(path, target, false).await,
@@ -59,6 +65,9 @@ impl Route {
 }
 #[derive(Clone)]
 struct View {
+    overwrite: Arc<Overwrite>,
+    #[cfg(target_os = "macos")]
+    cisco: cisco::Live,
     rules: Option<(
         crate::workspace::coverage::Live,
         crate::workspace::Level,
@@ -80,7 +89,25 @@ struct View {
     captured: bool,
 }
 impl View {
+    fn exception(&self, target: &Target, hint: Option<&Target>) -> Option<Decision> {
+        #[cfg(target_os = "macos")]
+        if let Some(d) = self.cisco.read().unwrap().decision(target, hint) {
+            return Some(d);
+        }
+        if target.ip().is_some_and(crate::workspace::coverage::local)
+            || matches!(target.host.trim_end_matches('.'), "localhost")
+            || target.host.trim_end_matches('.').ends_with(".localhost")
+            || target.host.trim_end_matches('.').ends_with(".local")
+        {
+            return self.rules.is_some().then_some(Decision::Direct);
+        }
+        self.overwrite.decide(target, hint)
+    }
     fn decide(&self, target: &Target) -> Decision {
+        if let Some(decision) = self.exception(target, None) {
+            return decision;
+        }
+
         match &self.rules {
             Some((policy, level, dedicated)) => {
                 policy.read().unwrap().decide(*level, *dedicated, target)
@@ -120,6 +147,7 @@ pub struct App {
     stop_receipts: Mutex<Vec<control::Connection>>,
     state: State,
     file: PathBuf,
+    overwrite_file: Option<PathBuf>,
     epoch: AtomicU64,
 }
 impl App {
@@ -179,6 +207,12 @@ impl App {
                 .route_locked(&view, ip, view.decide(ip))
                 .map(|r| (r, ip));
         };
+        // Evaluate the IP and the recovered hostname as one ordered list.
+        // Preserve the actual destination for direct TCP sockets.
+        if let Some(d) = view.exception(ip, Some(name)) {
+            let target = if d == Decision::Group { name } else { ip };
+            return self.route_locked(&view, target, d).map(|r| (r, target));
+        }
         // Preserve fixed IP routes, rejections and explicit CLI bypasses.
         // For System Route an otherwise unmatched IP may match by name.
         let (before, after) = match &view.rules {
@@ -481,7 +515,11 @@ async fn events(app: Arc<App>, native: Option<std::sync::mpsc::SyncSender<Value>
 }
 
 enum Host {
-    CommandLine { supervised: bool, stream: bool },
+    CommandLine {
+        supervised: bool,
+        stream: bool,
+        overwrite: Option<PathBuf>,
+    },
     Native(embedded::Host),
 }
 
@@ -511,13 +549,18 @@ pub async fn serve(
     transport: warp::Transport,
     supervised: bool,
     stream: bool,
+    overwrite: Option<PathBuf>,
 ) -> Result<()> {
     run(
         file,
         state,
         consent,
         transport,
-        Host::CommandLine { supervised, stream },
+        Host::CommandLine {
+            supervised,
+            stream,
+            overwrite,
+        },
     )
     .await
 }
@@ -534,6 +577,11 @@ async fn run(
     if native {
         state.read_profile()?;
     }
+    let overwrite_file = match &host {
+        Host::CommandLine { overwrite, .. } => overwrite.clone(),
+        Host::Native(_) => None,
+    };
+    let overwrite = Arc::new(Overwrite::read(overwrite_file.as_deref())?);
     let cfg = Config::read(&file)?;
     cfg.report_skipped();
     #[cfg(target_os = "macos")]
@@ -565,6 +613,9 @@ async fn run(
     let (stop, shutdown) = watch::channel(false);
     let (tx, rx) = mpsc::channel(16);
     let view = View {
+        overwrite,
+        #[cfg(target_os = "macos")]
+        cisco: cisco::start(gateway.cfg.capture.transparent() || overwrite_file.is_some()).await?,
         rules: None,
         parent: None,
         gateway,
@@ -592,6 +643,7 @@ async fn run(
         stop_receipts: Default::default(),
         state,
         file,
+        overwrite_file,
         epoch: AtomicU64::new(1),
     });
     if warp_mode == WarpMode::Required {
@@ -748,7 +800,7 @@ async fn isolated_daemon() {
         assert_eq!(c.warp, WarpMode::Off);
         assert!(c.nodes.iter().all(|n| n.addr.host == "127.0.0.1"));
     }
-    let result = serve(file, state, false, transport, false, false).await;
+    let result = serve(file, state, false, transport, false, false, None).await;
     result.unwrap();
 }
 #[cfg(test)]

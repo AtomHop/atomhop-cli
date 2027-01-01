@@ -192,7 +192,7 @@ struct Association {
 
 pub struct UdpSessions {
     app: Arc<App>,
-    sessions: HashMap<(SocketAddr, Target, u64, u64), Association>,
+    sessions: HashMap<(SocketAddr, Target, u64, u64, bool), Association>,
     responses: mpsc::Sender<(SocketAddr, Target, u64, Bytes)>,
     pub replies: mpsc::Receiver<(SocketAddr, Target, u64, Bytes)>,
     transparent: bool,
@@ -213,7 +213,13 @@ impl UdpSessions {
         let Ok(route) = app.route(&target, None) else {
             return;
         };
-        let key = (source, target.clone(), cookie, route.serial);
+        let key = (
+            source,
+            target.clone(),
+            cookie,
+            route.serial,
+            route.proxied(),
+        );
         let now = Instant::now();
         let alive = |s: &Association| {
             !s.send.is_closed() && now.duration_since(s.last) < Duration::from_secs(90)

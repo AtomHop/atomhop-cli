@@ -55,6 +55,21 @@ def suite(source, root):
         assert not state.exists(), checks
 
     check(base, 0, b"valid=1 skipped=0")
+    prefix = work / "local.yaml"
+    for rules, code, message in [
+        ("", 0, b"overwrite=0 ignored=0"),
+        ("rules:\n  - DOMAIN,docs.example.org,PROXY\n  - MATCH,DIRECT\n", 0, b"overwrite=1 ignored=1"),
+        ("rules:\n  - IP-CIDR6,::/0,REJECT\n", 0, b"Ignored fallback at overwrite line 2"),
+        ("rules:\n  - DOMAIN," + secret + ".test,UNKNOWN\n", 2, b"Invalid overwrite at line 2"),
+        ("rules:\n  - DOMAIN,example.org,PROXY\nproxies: []\n", 2, b"Invalid overwrite at line 3"),
+        ("#" * (128 * 1024 + 1), 2, b"128 KiB"),
+    ]:
+        prefix.write_text(rules)
+        prefix.chmod(0o600)
+        if auth:
+            os.chown(prefix, 19003, 19003)
+        status, out = invoke("check", "-c", config, "--overwrite", prefix)
+        assert status == code and message in out and not state.exists(), checks
     for port in [1, 65535, "00080"]:
         check({**base, "mixed-port": port}, 0)
     for port in [0, 65536, -1, True, "true", " 443", "443x", 443.5]:

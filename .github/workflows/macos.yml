@@ -1,6 +1,12 @@
 name: macOS CLI
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS test image
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-26]
   push:
     branches: [main]
   pull_request:
@@ -9,7 +15,7 @@ permissions:
   contents: read
 jobs:
   explicit:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 35
     env:
       CARGO_BUILD_TARGET: aarch64-apple-darwin

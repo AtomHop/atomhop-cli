@@ -19,6 +19,9 @@ struct Cli {
     config: std::path::PathBuf,
     #[arg(long, global = true)]
     state_dir: Option<std::path::PathBuf>,
+    /// Apply a local YAML rules prefix to check, run or normal startup. Reload rereads this file.
+    #[arg(long, global = true)]
+    overwrite: Option<std::path::PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -109,6 +112,17 @@ fn location(path: Option<std::path::PathBuf>, create: bool) -> anyhow::Result<st
 
 async fn run(args: Cli) -> anyhow::Result<()> {
     probe::DIAGNOSTIC.store(args.verbose, std::sync::atomic::Ordering::Relaxed);
+    if args.overwrite.is_some()
+        && !matches!(
+            &args.command,
+            None | Some(Command::Check | Command::Run { .. })
+        )
+    {
+        return Err(error::message(
+            error::INVALID,
+            "Use --overwrite with check, run or startup",
+        ));
+    }
     match args.command {
         Some(Command::Version) => println!("atomhop {}", env!("CARGO_PKG_VERSION")),
         Some(Command::Check) => {
@@ -120,6 +134,14 @@ async fn run(args: Cli) -> anyhow::Result<()> {
                 c.port,
                 c.group
             );
+            if let Some(path) = args.overwrite.as_deref() {
+                let prefix = config::overwrite::Overwrite::read(Some(path))?;
+                println!(
+                    "overwrite={} ignored={}",
+                    prefix.len(),
+                    prefix.ignored.len()
+                );
+            }
             c.report_skipped();
             for node in c.nodes {
                 println!("node={} protocol={}", node.index, node.kind.label());
@@ -259,6 +281,7 @@ async fn run(args: Cli) -> anyhow::Result<()> {
                 args.warp_transport,
                 supervised,
                 events,
+                args.overwrite,
             )
             .await?;
         }

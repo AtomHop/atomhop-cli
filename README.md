@@ -6,7 +6,7 @@ A native, TUN-free network layer for AI agents.
 
 AtomHop routes network connections from a local HTTP CONNECT or SOCKS5 client. On Linux, it can also route TCP and UDP from selected UIDs or cgroups, including applications that ignore proxy environment variables. The CLI runs in the foreground. The same executable controls the running instance.
 
-**Published preview v0.1.0-alpha.6 for Linux x86-64 and Apple Silicon.** Get the [standalone CLI and checksums](https://github.com/AtomHop/atomhop-cli/releases/tag/v0.1.0-alpha.6) and follow the [download instructions](docs/quickstart.md#download-and-verify). For a graphical interface, install [AtomHop for Mac](https://github.com/AtomHop/AtomHop). Both use the same Rust engine.
+**Published preview v0.1.0-alpha.9 for Linux x86-64 and Apple Silicon.** Get the [standalone CLI and checksums](https://github.com/AtomHop/atomhop-cli/releases/tag/v0.1.0-alpha.9) and follow the [download instructions](docs/quickstart.md#download-and-verify). For a graphical interface, install [AtomHop for Mac](https://github.com/AtomHop/AtomHop). Both use the same Rust engine.
 
 | Use | Runtime |
 |---|---|
@@ -53,6 +53,26 @@ curl --proxy http://127.0.0.1:7897 https://example.com/
 
 The proxy port is loopback-only. Other local users can use the unauthenticated proxy port. The private control socket checks the peer's UID and protocol version. Use a dedicated account and an isolated host for untrusted workloads.
 
+## Local routing exceptions
+
+Keep private rules separate from the server list. Save a small YAML file such as `exceptions.yaml` with one rule per line.
+
+```yaml
+rules:
+  - DOMAIN-SUFFIX,office.example.org,DIRECT
+  - IP-CIDR,192.0.2.0/24,DIRECT,no-resolve
+  - DOMAIN,docs.example.net,PROXY
+```
+
+```sh
+./atomhop check -c ./config.yaml --overwrite ./exceptions.yaml
+./atomhop -c ./config.yaml --overwrite ./exceptions.yaml
+```
+
+With an imported profile, use `./atomhop run --overwrite ./exceptions.yaml`. Edit the same file and call `./atomhop reload` in another terminal. The reload must also verify a route. A failed reload leaves the previous configuration active. Empty the file and reload to remove the exceptions.
+
+The first matching rule wins. Use `DOMAIN`, `DOMAIN-SUFFIX`, `IP-CIDR` or `IP-CIDR6` with `DIRECT`, `PROXY` or `REJECT`. IP rules use an available destination address without a DNS lookup. `MATCH` and zero-length network prefixes are ignored with line numbers. Unmatched requests keep the original policy. See [Overwrite and VPN routing](docs/workspace.md#overwrite-and-vpn-routing) for limits and macOS behavior.
+
 ## WARP
 
 A WARP path goes from AtomHop through Cloudflare to the same configured proxy node. That node is still the final egress. Set `atomhop.warp.mode` to `off`, `auto`, or `required`. The default is `off`. Auto keeps healthy ordinary routes available during registration or connectivity problems.
@@ -90,4 +110,4 @@ The archive under `dist/` includes the executable, sample configurations, docume
 
 ## Shared engine
 
-The CLI is a client of the `atomhop_core` Rust library in [src/lib.rs](https://github.com/AtomHop/atomhop-cli/blob/v0.1.0-alpha.6/src/lib.rs). The native Mac app links that library at build time, with the CLI feature disabled. It owns an in-process session and receives snapshots without a control socket. Only macOS app routing starts a watchdog and the separate official provider. See the [native host interface](https://github.com/AtomHop/atomhop-cli/blob/v0.1.0-alpha.6/include/AtomHop.h) and [build instructions](docs/macos.md#native-host).
+The CLI is a client of the `atomhop_core` Rust library in [src/lib.rs](https://github.com/AtomHop/atomhop-cli/blob/v0.1.0-alpha.9/src/lib.rs). The native Mac app links that library at build time, with the CLI feature disabled. It owns an in-process session and receives snapshots without a control socket. Only macOS app routing starts a watchdog and the separate official provider. See the [native host interface](https://github.com/AtomHop/atomhop-cli/blob/v0.1.0-alpha.9/include/AtomHop.h) and [build instructions](docs/macos.md#native-host).

@@ -22,7 +22,11 @@ type Apps = BTreeMap<String, Arc<App>>;
 type History = Arc<Mutex<HashMap<Path, (u64, Option<Sample>)>>>;
 type Cell = Arc<OnceCell<Option<Sample>>>;
 
+const OVERWRITE: &str = "overwrite.json";
+
 pub struct Desktop {
+    prefix: Arc<Overwrite>,
+    yaml: String,
     state: State,
     _guard: std::fs::File,
     library: Library,
@@ -34,6 +38,10 @@ pub struct Desktop {
 impl Desktop {
     pub fn open(state: State, resources: &std::path::Path, updates: bool) -> Result<Self> {
         let guard = state.lock("instance.lock").context("Workspace in use")?;
+        let yaml = state
+            .load_limit::<String>(OVERWRITE, 1024 * 1024)?
+            .unwrap_or_default();
+        let prefix = Arc::new(Overwrite::parse(yaml.as_bytes())?);
         let mut library = Library::open(&state)?;
         let authorized = state.load::<bool>("access-v1.json")? == Some(true);
         library.warp = authorized;
@@ -42,6 +50,8 @@ impl Desktop {
             tokio::spawn(coverage::Policy::updates(state.clone(), rules.clone()));
         }
         Ok(Self {
+            prefix,
+            yaml,
             state,
             _guard: guard,
             library,
@@ -100,6 +110,21 @@ impl Desktop {
                 self.authorized = true;
             }
             "read" | "status" | "health" => {}
+            "overwrite" | "checkOverwrite" => {
+                let prefix = Arc::new(Overwrite::parse(data)?);
+                if op == "checkOverwrite" {
+                    return Ok(
+                        json!({"authorized":true,"running":self.session.is_some(),"routes":{},"ignored":prefix.ignored,"ruleCount":prefix.len()}),
+                    );
+                }
+                let yaml = String::from_utf8(data.to_owned())?;
+                self.state.save(OVERWRITE, &yaml)?;
+                if let Some(session) = &self.session {
+                    session.install(prefix.clone())
+                }
+                self.yaml = yaml;
+                self.prefix = prefix;
+            }
             "start" => {
                 ensure!(self.session.is_none(), "Already running");
                 ensure!(
@@ -113,6 +138,7 @@ impl Desktop {
                         &self.state,
                         &self.library,
                         self.rules.clone(),
+                        self.prefix.clone(),
                         owners,
                         trial,
                     )
@@ -142,6 +168,11 @@ impl Desktop {
         } else {
             self.library.snapshot()
         };
+        if matches!(op, "read" | "authorize" | "overwrite") {
+            result["overwrite"] = json!(self.yaml);
+            result["ignored"] = json!(self.prefix.ignored);
+            result["ruleCount"] = json!(self.prefix.len());
+        }
         result["authorized"] = json!(self.authorized);
         result["report"] = report;
         result["warning"] = json!(warning);
@@ -182,6 +213,7 @@ impl Running {
         state: &State,
         lib: &Library,
         rules: Live,
+        prefix: Arc<Overwrite>,
         owners: Owners,
         trial: Option<u16>,
     ) -> Result<Self> {
@@ -209,6 +241,7 @@ impl Running {
         let warp = Arc::new(Warp::new(device));
         let (cancel, shutdown) = watch::channel(false);
         let (changes, updated) = watch::channel(());
+        let cisco = cisco::start(true).await?;
         let mut apps = Apps::new();
         let mut ports = vec![];
         let mut listeners = vec![];
@@ -230,7 +263,10 @@ impl Running {
                 ports.push((owners[id].clone(), port))
             }
             let app = Arc::new(App {
+                overwrite_file: None,
                 view: RwLock::new(View {
+                    overwrite: prefix.clone(),
+                    cisco: cisco.clone(),
                     parent,
                     rules: Some((rules.clone(), lib.level, id != SYSTEM)),
                     gateway,
@@ -287,6 +323,18 @@ impl Running {
             warp,
             history,
         })
+    }
+    fn install(&self, prefix: Arc<Overwrite>) {
+        // Block new connections on every listener until all views agree.
+        let mut views: Vec<_> = self
+            .apps
+            .values()
+            .map(|a| a.view.write().unwrap())
+            .collect();
+        for v in &mut views {
+            v.overwrite = prefix.clone();
+            v.serial += 1;
+        }
     }
     fn apply(&self, lib: &Library, nodes: &[crate::config::Node]) {
         let mut changed = false;
@@ -840,8 +888,15 @@ mod tests {
             ),
         ]);
         crate::capture::Controller::authorize().await?;
-        let mut session =
-            Running::start(&state, &lib, coverage::fixture(), owners, Some(100)).await?;
+        let mut session = Running::start(
+            &state,
+            &lib,
+            coverage::fixture(),
+            Default::default(),
+            owners,
+            Some(100),
+        )
+        .await?;
         let sys = &session.apps[SYSTEM];
         let agent = &session.apps["agent"];
         let editor = &session.apps["editor"];
@@ -867,6 +922,34 @@ mod tests {
                 .path
                 .is_none()
         );
+        // A single prefix applies to all listeners without disturbing a
+        // verified exit. The provider may supply both an IP and TLS name.
+        let prefix=Arc::new(Overwrite::parse(b"rules:\n - IP-CIDR,192.0.2.0/24,DIRECT\n - DOMAIN,api.test,PROXY\n - DOMAIN-SUFFIX,example.test,DIRECT\n - DOMAIN,blocked.test,REJECT\n - DOMAIN,localhost,PROXY\n - MATCH,DIRECT")?);
+        session.install(prefix);
+        let ip = Target::new("192.0.2.2", 443)?;
+        let public = Target::new("203.0.113.15", 443)?;
+        let hint = Target::new("api.test", 443)?;
+        for (listener, i) in [(sys, 0), (agent, 1)] {
+            assert!(!listener.provider_route(&ip, Some(&hint))?.0.proxied());
+            assert!(!listener.provider_route(&public, Some(&target))?.0.proxied());
+            assert!(!listener.route(&target, None)?.proxied());
+            assert!(
+                !listener
+                    .route(&Target::new("localhost", 443)?, None)?
+                    .proxied()
+            );
+            assert!(
+                listener
+                    .route(&Target::new("blocked.test", 443)?, None)
+                    .is_err()
+            );
+            assert_eq!(listener.route(&hint, None)?.path, Some(Path::plain(i)));
+            assert_eq!(listener.route(&public, None)?.path, Some(Path::plain(i)));
+        }
+        marker(ports[0], "trojan").await?;
+        marker(ports[1], "anytls").await?;
+        session.install(Default::default());
+        assert!(agent.route(&target, None)?.proxied());
         // Exercise the real 15 s cadence once. No replacement of the
         // scheduler, measurement or proof code during this window.
         let signal = |action: &'static str| async move {

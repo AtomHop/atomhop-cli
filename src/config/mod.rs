@@ -1,6 +1,7 @@
 mod credentials;
 pub mod import;
 pub(crate) mod node;
+pub mod overwrite;
 use crate::target::Target;
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
@@ -473,25 +474,25 @@ impl Config {
     }
     pub fn decide(&self, target: &Target) -> Decision {
         let ip = target.ip();
-        let domain = ip.is_none();
-        let name = target.host.trim_end_matches('.');
-        for rule in &self.rules {
-            let matches = match &rule.test {
-                Matcher::All => true,
-                Matcher::Net(net) => ip.is_some_and(|addr| net.contains(&addr)),
-                Matcher::Domain(s) => domain && name == s,
-                Matcher::Suffix(s) => {
-                    domain
-                        && (name == s || name.strip_suffix(&**s).is_some_and(|p| p.ends_with('.')))
-                }
-                Matcher::Keyword(s) => domain && name.contains(&**s),
-                Matcher::Port(p) => target.port == *p,
-            };
-            if matches {
-                return rule.action;
-            }
+        let name = ip.is_none().then(|| target.host.trim_end_matches('.'));
+        self.rules
+            .iter()
+            .find(|r| r.matches(ip, name, target.port))
+            .map_or(Decision::Group, |r| r.action)
+    }
+}
+
+impl Rule {
+    fn matches(&self, ip: Option<std::net::IpAddr>, name: Option<&str>, port: u16) -> bool {
+        match &self.test {
+            Matcher::All => true,
+            Matcher::Net(net) => ip.is_some_and(|addr| net.contains(&addr)),
+            Matcher::Domain(s) => name.is_some_and(|n| n == s),
+            Matcher::Suffix(s) => name
+                .is_some_and(|n| n == s || n.strip_suffix(&**s).is_some_and(|p| p.ends_with('.'))),
+            Matcher::Keyword(s) => name.is_some_and(|n| n.contains(&**s)),
+            Matcher::Port(p) => port == *p,
         }
-        Decision::Group
     }
 }
 

@@ -63,6 +63,16 @@ A verified route confirms an independent HTTPS connection through a specific
 local entrance. Neither by itself proves that macOS captured a particular
 application. Validate application identity and DNS forwarding on a separate Mac.
 
+## Overwrite and VPN routing
+
+The editor passes UTF-8 YAML in the workspace data buffer. `checkOverwrite` returns `ruleCount` and `ignored` line numbers without writing. `overwrite` validates again, atomically saves the private file and updates the route views for new connections. `read` returns the saved text. Periodic status messages exclude the text. Only a local user action can replace it. Server imports and rule downloads leave it alone.
+
+Use a block list under `rules` with at most 2,048 entries in 128 KiB. See the [example](../README.md#local-routing-exceptions). An empty file or `rules: []` removes all exceptions. Other top-level settings, routing groups, aliases and unsupported actions are invalid. `MATCH` and IPv4 or IPv6 `/0` rules leave the built-in fallback intact. A CIDR can include `no-resolve`. A rule uses only the destination IP if one is available. A recovered TLS name and the destination IP are checked in a single pass, preserving the order of the list.
+
+Local addresses are exempt from Overwrite. On macOS the desktop, transparent CLI and explicit CLI with `--overwrite` read Cisco Secure Client or AnyConnect status when installed. They protect the VPN endpoint, split-include routes and supplemental DNS suffixes served inside those routes before checking user rules. The desktop also exempts network infrastructure processes. An unreadable snapshot or unsupported tunnel mode prevents startup. While running, network notifications trigger a refresh and a periodic check covers missed events. A transient read error retains the last snapshot. A confirmed disconnect removes the automatic VPN exceptions. A newly detected unsupported tunnel policy blocks forwarding.
+
+`DIRECT` hands the connection to the OS, which may route it through a VPN. It does not require the VPN to be online. Keep VPN-only access controls in the VPN policy. `PROXY` uses the eligible servers of the current route. A dedicated agent never falls back to the system pool. `REJECT` blocks the connection. If no rule matches, the normal coverage or CLI configuration applies. Existing TCP streams continue until they close.
+
 ## Coverage releases
 
 The desktop repository supplies the initial editable data and upstream license
