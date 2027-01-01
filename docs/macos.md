@@ -1,6 +1,6 @@
 # AtomHop on Apple Silicon
 
-The standalone CLI requires macOS 13 or later. Explicit HTTP CONNECT and SOCKS5 clients need no extra software. The [desktop app](https://github.com/AtomHop/atomhop-desktop) links the shared Rust library and keeps a separate profile.
+The standalone CLI requires macOS 13 or later. Explicit HTTP CONNECT and SOCKS5 clients need no extra software. The [desktop app](https://github.com/AtomHop/atomhop) links the shared Rust library and keeps a separate profile.
 
 ## Routing selected applications
 
