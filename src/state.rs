@@ -76,6 +76,14 @@ impl State {
     }
 
     pub fn load<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
+        self.load_limit(name, 256 * 1024)
+    }
+
+    pub(crate) fn load_limit<T: DeserializeOwned>(
+        &self,
+        name: &str,
+        limit: u64,
+    ) -> Result<Option<T>> {
         let path = self.path(name);
         if let Err(e) = fs::symlink_metadata(&path) {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -84,11 +92,8 @@ impl State {
             return Err(e.into());
         }
         let f = private_file(&path, false)?;
-        ensure!(
-            f.metadata()?.len() <= 256 * 1024,
-            "invalid private state length"
-        );
-        let v = serde_json::from_reader(f.take(256 * 1024))
+        ensure!(f.metadata()?.len() <= limit, "invalid private state length");
+        let v = serde_json::from_reader(f.take(limit))
             .map_err(|_| anyhow::anyhow!("corrupt private state; kept unchanged"))?;
         Ok(Some(v))
     }

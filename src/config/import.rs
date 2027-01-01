@@ -41,6 +41,13 @@ async fn download(input: &[u8]) -> Result<Vec<u8>> {
     fetch(input, reqwest::Client::builder()).await
 }
 async fn fetch(input: &[u8], builder: reqwest::ClientBuilder) -> Result<Vec<u8>> {
+    request(input, builder, false).await
+}
+pub(crate) async fn request(
+    input: &[u8],
+    builder: reqwest::ClientBuilder,
+    allow_http: bool,
+) -> Result<Vec<u8>> {
     use reqwest::{Url, redirect::Policy};
     let url = std::str::from_utf8(input)
         .ok()
@@ -48,7 +55,7 @@ async fn fetch(input: &[u8], builder: reqwest::ClientBuilder) -> Result<Vec<u8>>
         .filter(|s| !s.contains(char::is_whitespace))
         .and_then(|s| Url::parse(s).ok())
         .filter(|u| {
-            u.scheme() == "https"
+            (u.scheme() == "https" || (allow_http && u.scheme() == "http"))
                 && u.has_host()
                 && u.username().is_empty()
                 && u.password().is_none()
@@ -56,7 +63,7 @@ async fn fetch(input: &[u8], builder: reqwest::ClientBuilder) -> Result<Vec<u8>>
         })
         .context("enter a single HTTPS subscription URL without user info or fragment")?;
     let response = builder
-        .https_only(true)
+        .https_only(!allow_http)
         .redirect(Policy::none())
         .no_proxy()
         .user_agent(concat!(
@@ -89,6 +96,19 @@ async fn fetch(input: &[u8], builder: reqwest::ClientBuilder) -> Result<Vec<u8>>
         result.extend_from_slice(&bytes);
     }
     Ok(result)
+}
+
+pub(crate) fn rows(input: &[u8]) -> Result<Vec<V>> {
+    ensure!(input.len() <= MAX, "YAML exceeds 4 MiB");
+    let mut doc: V =
+        serde_yaml_ng::from_slice(input).map_err(|_| anyhow::anyhow!("Invalid YAML"))?;
+    credentials::preserve(&mut doc, input)
+        .map_err(|_| anyhow::anyhow!("Invalid YAML credentials"))?;
+    let list = doc["proxies"]
+        .as_sequence()
+        .context("Expected a YAML proxies list")?;
+    ensure!(list.len() <= 4096, "Too many servers");
+    Ok(list.clone())
 }
 
 pub fn summary(config: &Config) -> Value {

@@ -170,28 +170,34 @@ pub(super) fn request_stop(child: &mut Child) -> Result<()> {
 #[derive(Default)]
 pub(super) struct Progress {
     active: bool,
-    dns_off: bool,
+    dns_ok: bool,
     applied: bool,
     ready: bool,
     cleared: bool,
 }
 impl Progress {
-    pub(super) fn accept(&mut self, line: &str, count: usize) -> Result<()> {
+    pub(super) fn accept(
+        &mut self,
+        line: &str,
+        count: usize,
+        proxies: usize,
+        dns: bool,
+    ) -> Result<()> {
         if line == "Extension: active" {
             self.active = true;
-        } else if line.starts_with("DNS proxy: off") {
-            self.dns_off = true;
+        } else if (!dns && line.starts_with("DNS proxy: off")) || (dns && line == "DNS proxy: on") {
+            self.dns_ok = true;
         } else if line.starts_with("DNS proxy:") {
             bail!("unexpected DNS setting");
         } else if line.starts_with("Profile ") {
             self.applied = true;
             ensure!(
-                line == format!("Profile \"AtomHop\": 1 proxies, {count} rules applied"),
+                line == format!("Profile \"AtomHop\": {proxies} proxies, {count} rules applied"),
                 "provider rejected a rule"
             );
         } else if line.starts_with("Redirecting traffic.") {
             ensure!(
-                self.active && self.dns_off && self.applied,
+                self.active && self.dns_ok && self.applied,
                 "incomplete provider receipt"
             );
             self.ready = true;

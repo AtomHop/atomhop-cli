@@ -163,3 +163,70 @@ pub extern "C" fn ah_supervise() -> i32 {
         _ => 1,
     }
 }
+
+/// The native host serializes calls on its workspace actor. Network work
+/// runs on the owned runtime and never borrows caller memory beyond a call.
+pub struct Workspace {
+    runtime: tokio::runtime::Runtime,
+    desktop: crate::service::desktop::Desktop,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ah_workspace_open(
+    path: *const c_char,
+    coverage: *const c_char,
+    updates: bool,
+    out: *mut *mut Workspace,
+) -> Reply {
+    respond(|| {
+        ensure!(!out.is_null(), "Missing workspace output");
+        unsafe { *out = ptr::null_mut() };
+        let state = unsafe { directory(path, true)? };
+        let folder = std::path::Path::new(unsafe { string(coverage)? });
+        let runtime = Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .thread_name("atomhop-routes")
+            .build()?;
+        let desktop = runtime
+            .block_on(async { crate::service::desktop::Desktop::open(state, folder, updates) })?;
+        unsafe { *out = Box::into_raw(Box::new(Workspace { runtime, desktop })) };
+        Ok(None)
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ah_workspace_call(
+    handle: *mut Workspace,
+    json: *const c_char,
+    data: *const u8,
+    len: usize,
+) -> Reply {
+    respond(|| {
+        let Some(ws) = (unsafe { handle.as_mut() }) else {
+            anyhow::bail!("Workspace is closed")
+        };
+        let cmd = serde_json::from_str(unsafe { string(json)? })
+            .map_err(|_| anyhow::anyhow!("Invalid action"))?;
+        ensure!(len <= 4 * 1024 * 1024, "YAML exceeds 4 MiB");
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            ensure!(!data.is_null(), "Missing input");
+            unsafe { std::slice::from_raw_parts(data, len) }
+        };
+        let response = ws.runtime.block_on(ws.desktop.command(cmd, bytes))?;
+        Ok(Some(response.to_string()))
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ah_workspace_close(handle: *mut Workspace) -> Reply {
+    respond(|| {
+        if !handle.is_null() {
+            let mut ws = unsafe { Box::from_raw(handle) };
+            let result = ws.runtime.block_on(ws.desktop.stop());
+            ws.runtime.shutdown_timeout(Duration::from_secs(2));
+            result?;
+        }
+        Ok(None)
+    })
+}

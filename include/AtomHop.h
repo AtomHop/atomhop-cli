@@ -27,6 +27,13 @@ AHReply ah_select(const AHSession *session, const char *node, bool warp);
 void ah_stop(const AHSession *session);
 void ah_destroy(AHSession *session);
 
+// Serialize calls on one owner. Close releases the handle even on error.
+// The data pointer is only required for import. No secrets in command JSON.
+typedef struct AHWorkspace AHWorkspace;
+AHReply ah_workspace_open(const char *directory, const char *coverage, bool updates, AHWorkspace **out);
+AHReply ah_workspace_call(AHWorkspace *handle, const char *command, const uint8_t *data, size_t length);
+AHReply ah_workspace_close(AHWorkspace *handle);
+
 // Used only by an isolated invocation of this same application executable.
 int32_t ah_supervise(void);
 #endif

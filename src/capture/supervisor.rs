@@ -120,7 +120,19 @@ pub(super) fn run() -> Result<()> {
             Ok(Event::Closed) => stop = true,
             Ok(Event::Fault) => failed = true,
             Ok(Event::Output(line)) => {
-                if transcript.accept(&line, plan.count()).is_err() {
+                if transcript
+                    .accept(
+                        &line,
+                        plan.count(),
+                        if plan.approval {
+                            0
+                        } else {
+                            1 + plan.desktop.as_ref().map_or(0, Vec::len)
+                        },
+                        plan.approval || plan.desktop.is_some(),
+                    )
+                    .is_err()
+                {
                     failed = true;
                 }
                 if !ready && transcript.ready() && !failed && stopping.is_none() {

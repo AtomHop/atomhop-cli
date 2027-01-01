@@ -11,6 +11,19 @@ import Foundation
             print("rejected", errors.count, "warnings", warnings.count)
             exit(1)
         }
+        if profile.dnsEnabled && profile.proxies.isEmpty {
+            precondition(profile.rules.count == 1 && profile.rules.first?["action"] as? String == "DIRECT")
+            print("upstream parser accepted desktop routes")
+            return
+        }
+        if profile.dnsEnabled {
+            precondition(profile.name == "AtomHop" && profile.proxies.count == 3)
+            precondition(profile.proxies.allSatisfy { $0.host == "127.0.0.1" && $0.type == "socks5" && $0.sendDomain })
+            precondition(profile.rules.count == 5)
+            precondition(profile.rules.last?["processNames"] as? String == "*")
+            print("upstream parser accepted desktop routes")
+            return
+        }
         precondition(!profile.dnsEnabled)
         precondition(profile.name == "AtomHop" && profile.proxies.count == 1)
         let p = profile.proxies[0]

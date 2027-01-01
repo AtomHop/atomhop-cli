@@ -208,6 +208,28 @@ fn check_keys(val: &V, keys: &[&str], part: &str) -> Result<()> {
 }
 
 impl Config {
+    #[cfg(all(target_os = "macos", any(not(feature = "cli"), test)))]
+    pub(crate) fn pool(
+        port: u16,
+        nodes: Vec<Node>,
+        group: String,
+        members: Vec<usize>,
+        warp: WarpMode,
+    ) -> Self {
+        Self {
+            port,
+            nodes,
+            group,
+            members,
+            skipped: vec![],
+            capture: Capture::default(),
+            warp,
+            rules: vec![Rule {
+                test: Matcher::All,
+                action: Decision::Group,
+            }],
+        }
+    }
     pub fn report_skipped(&self) {
         for skip in &self.skipped {
             eprintln!("skipped={} field={}", skip.index, skip.field);

@@ -115,6 +115,12 @@ impl Policy {
         {
             return None;
         }
+        if self
+            .last_sweep
+            .is_some_and(|last| now >= last + Duration::from_secs(2 * SWEEP))
+        {
+            self.wins.clear();
+        }
         self.last_sweep = Some(now);
         let mut previous = std::mem::take(&mut self.wins);
         let mut best = None;
@@ -310,6 +316,16 @@ mod tests {
             assert_eq!(
                 p.sweep(i * 60, W, &[(A, t(70)), (W, t(100))]),
                 (i == 33).then_some(A)
+            );
+        }
+    }
+    #[test]
+    fn missing_sweep_breaks_a_streak() {
+        let mut policy = Policy::default();
+        for i in [0, 60, 180, 240, 300] {
+            assert_eq!(
+                policy.sweep(i, A, &[(A, t(100)), (B, t(70))]),
+                (i == 300).then_some(B)
             );
         }
     }

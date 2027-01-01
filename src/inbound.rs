@@ -106,6 +106,7 @@ async fn accept(client: TcpStream, app: Arc<App>) -> Result<()> {
         }
         Request::Connect(target, socks) => {
             let verification = ticket.is_some();
+            let app = if verification { app } else { app.effective() };
             let route = match app.route(&target, ticket) {
                 Ok(r) => r,
                 Err(e) => {
@@ -201,7 +202,8 @@ impl UdpSessions {
         }
     }
     pub fn send(&mut self, source: SocketAddr, target: Target, cookie: u64, data: Bytes) {
-        let Ok(route) = self.app.route(&target, None) else {
+        let app = self.app.effective();
+        let Ok(route) = app.route(&target, None) else {
             return;
         };
         let key = (source, target.clone(), cookie, route.serial);
@@ -241,7 +243,6 @@ impl UdpSessions {
             },
         );
         let responses = self.responses.clone();
-        let app = self.app.clone();
         let transparent = self.transparent;
         tokio::spawn(async move {
             let Ok(Ok(mut pipe)) = timeout(SETUP, route.udp(&target)).await else {
@@ -254,14 +255,14 @@ impl UdpSessions {
                     msg=incoming.recv()=>if let Some(data)=msg{
                         let n=data.len();
                         if pipe.tx.send(data).await.is_err(){break}
-                        app.transferred(false,n);
+                        app.transferred(&route,false,n);
                         last_tx=Some(Instant::now());
                     }else{break},
                     reply=pipe.rx.recv()=>if let Some(data)=reply{
                         if last_tx.take().is_some_and(|sent|sent.elapsed()<Duration::from_secs(15)){app.activity(&route,transparent);}
                         let n=data.len();
                         if responses.send((source,target.clone(),cookie,data)).await.is_err(){break}
-                        app.transferred(true,n);
+                        app.transferred(&route,true,n);
                     }else{break},
                     _=responses.closed()=>break,
                     _=tokio::time::sleep(Duration::from_secs(90))=>break,

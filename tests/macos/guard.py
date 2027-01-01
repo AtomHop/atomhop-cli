@@ -154,7 +154,7 @@ def run(args, root):
            "ATOMHOP_LOOPBACK_LAB": "1", "ATOMHOP_STATE_DIR": str(root / "s"),
            "LANG": "en_US.UTF-8"}
     if args.parser:
-        if args.mode != "cli" or not args.parser.is_file():
+        if args.mode not in ("cli", "workspace") or not args.parser.is_file():
             raise ValueError("provide a local parser only for CLI verification")
         env["ATOMHOP_PROFILE_PARSER"] = str(args.parser.resolve())
     if args.mode == "watchdog":
@@ -250,7 +250,7 @@ if __name__ == "__main__":
         raise SystemExit("requires unprivileged macOS with Python assertions enabled")
     p = argparse.ArgumentParser()
     p.add_argument("mode", choices=["watchdog", "cli", "ordinary", "h2", "h3", "bridge", "perf",
-                                   "routing", "routing-base", "bench5", "faultwarp"])
+                                   "workspace", "routing", "routing-base", "bench5", "faultwarp"])
     p.add_argument("--watch-pid", type=int, action="append", default=[])
     p.add_argument("--cli", type=Path)
     p.add_argument("--test", type=Path)

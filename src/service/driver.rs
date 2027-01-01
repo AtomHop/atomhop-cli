@@ -694,7 +694,7 @@ impl Engine {
     }
 }
 
-async fn background_warp(app: Arc<App>, consent: bool) {
+pub(super) async fn background_warp(app: Arc<App>, consent: bool) {
     // The transport spans reloads, but the old gateway and its stream and
     // datagram pools belong only to the previous configuration generation.
     let warp = {

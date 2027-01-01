@@ -16,7 +16,7 @@ import uuid
 tests = Path(__file__).resolve().parents[1]
 clients = tests / "linux"
 mode, cli, test, reference, count = sys.argv[1:]
-scenario = mode if mode in {"routing", "routing-base", "bench5", "faultwarp"} else None
+scenario = mode if mode in {"workspace", "routing", "routing-base", "bench5", "faultwarp"} else None
 if scenario:
     mode = "ordinary"
 bridge = mode == "bridge"
@@ -199,6 +199,29 @@ def check_matrix():
         if bridge:
             import bridge_checks
             bridge_checks.sessions(cli, test, matrix, conf, env, port, cert, labels, request, root)
+            return
+        if scenario == "workspace":
+            env["PEER_CASE"] = "workspace"
+            # Interrupt only the isolated AnyTLS reference endpoint. A new request
+            # through the unaffected endpoint must still carry the expected marker.
+            import threading
+
+            def change_health():
+                for action in ("block", "recover"):
+                    while not (root / action).exists():
+                        time.sleep(.01)
+                    if action == "block":
+                        matrix.blocked.add("anytls")
+                    else:
+                        matrix.blocked.discard("anytls")
+                    (root / (action + "-ack")).touch()
+
+            threading.Thread(target=change_health, daemon=True).start()
+            out = subprocess.run([test, "--ignored", "--exact", "service::desktop::tests::isolated_workspace",
+                                  "--nocapture"], env=env, timeout=112, text=True)
+            assert out.returncode == 0
+            assert (root / "peer-workspace").read_text().endswith("cleared\n")
+            print("Workspace owner routing and provider cleanup passed")
             return
         daemon = subprocess.Popen([test, "--ignored", "--nocapture", "service::isolated_daemon"],
                                   env=env, stdout=subprocess.DEVNULL)

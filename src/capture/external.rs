@@ -82,6 +82,66 @@ impl Controller {
                 _=sleep(Duration::from_millis(100))=>{}
             }
         };
+        self.start_plan(plan).await
+    }
+    #[cfg(any(not(feature = "cli"), test))]
+    pub(crate) async fn desktop(
+        port: u16,
+        agents: Vec<(Vec<String>, u16)>,
+        trial: Option<u16>,
+    ) -> Result<Self> {
+        let plan = Plan {
+            port,
+            applications: vec![],
+            trial,
+            desktop: Some(agents),
+            approval: false,
+        };
+        Self::checked(plan, if trial.is_some() { 30 } else { 60 }).await
+    }
+    #[cfg(any(not(feature = "cli"), test))]
+    pub(crate) async fn authorize() -> Result<()> {
+        let plan = Plan {
+            port: 0,
+            applications: vec![],
+            trial: Some(10),
+            desktop: None,
+            approval: true,
+        };
+        let mut provider = Self::checked(plan, 120).await?;
+        provider.detach();
+        provider.drain().await
+    }
+    #[cfg(any(not(feature = "cli"), test))]
+    async fn checked(plan: Plan, limit: u64) -> Result<Self> {
+        plan.render()?;
+        ensure!(
+            serde_json::to_vec(&plan)?.len() < 16384,
+            "Too many application paths"
+        );
+        #[cfg(not(test))]
+        tokio::task::spawn_blocking(provider::preflight).await??;
+        #[cfg(test)]
+        ensure!(
+            std::env::var("ATOMHOP_LOOPBACK_LAB").as_deref() == Ok("1"),
+            "Isolated test only"
+        );
+        let mut c = Self {
+            active: true,
+            cancel: None,
+            task: None,
+        };
+        match timeout(Duration::from_secs(limit), c.start_plan(plan)).await {
+            Ok(result) => result?,
+            Err(_) => {
+                c.detach();
+                c.drain().await?;
+                bail!("ProxyBridge approval timed out")
+            }
+        }
+        Ok(c)
+    }
+    async fn start_plan(&mut self, plan: Plan) -> Result<()> {
         let (cancel, closed) = oneshot::channel();
         self.cancel = Some(cancel);
         let (ready, rx) = oneshot::channel();

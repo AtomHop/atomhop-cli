@@ -1,4 +1,6 @@
 mod control;
+#[cfg(all(target_os = "macos", any(not(feature = "cli"), test)))]
+pub mod desktop;
 mod driver;
 pub mod embedded;
 mod measure;
@@ -57,6 +59,12 @@ impl Route {
 }
 #[derive(Clone)]
 struct View {
+    rules: Option<(
+        crate::workspace::coverage::Live,
+        crate::workspace::Level,
+        bool,
+    )>,
+    parent: Option<Arc<App>>,
     gateway: Arc<Gateway>,
     mode: Mode,
     active: Option<Path>,
@@ -107,6 +115,14 @@ pub struct App {
     epoch: AtomicU64,
 }
 impl App {
+    pub(crate) fn effective(self: &Arc<Self>) -> Arc<Self> {
+        self.view
+            .read()
+            .unwrap()
+            .parent
+            .clone()
+            .unwrap_or_else(|| self.clone())
+    }
     fn current(&self) -> View {
         self.view.read().unwrap().clone()
     }
@@ -155,7 +171,13 @@ impl App {
             });
         }
         let gateway = &view.gateway;
-        let path = match gateway.cfg.decide(target) {
+        let decision = match &view.rules {
+            Some((policy, level, dedicated)) => {
+                policy.read().unwrap().decide(*level, *dedicated, target)
+            }
+            None => gateway.cfg.decide(target),
+        };
+        let path = match decision {
             Decision::Direct => None,
             Decision::Group if view.active.is_some() => view.active,
             Decision::Fixed(index) if view.active.is_some_and(|p| p.index == index) => view.active,
@@ -186,7 +208,10 @@ impl App {
             self.stats.direct.fetch_add(1, Relaxed);
         }
     }
-    pub fn transferred(&self, down: bool, n: usize) {
+    pub fn transferred(&self, route: &Route, down: bool, n: usize) {
+        if route.path.is_none() && self.view.read().unwrap().rules.is_some() {
+            return;
+        }
         let counter = if down {
             &self.stats.downloaded
         } else {
@@ -298,7 +323,7 @@ impl Observed<'_> {
         if self.disabled {
             return;
         }
-        self.app.transferred(read, n);
+        self.app.transferred(self.route, read, n);
         let now = epoch();
         if read {
             self.read_at = now
@@ -498,6 +523,8 @@ async fn run(
     let (stop, shutdown) = watch::channel(false);
     let (tx, rx) = mpsc::channel(16);
     let view = View {
+        rules: None,
+        parent: None,
         gateway,
         mode: Mode::Auto,
         active: None,
