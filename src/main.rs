@@ -1,7 +1,7 @@
 mod error;
 mod selection;
 
-#[cfg_attr(target_os = "macos", path = "capture/macos.rs")]
+#[cfg_attr(any(target_os = "macos", windows), path = "capture/external.rs")]
 mod capture;
 mod inbound;
 mod probe;
@@ -17,6 +17,8 @@ mod tls;
 
 mod state;
 mod warp;
+#[cfg(windows)]
+mod windows;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -43,12 +45,22 @@ enum Command {
     Version,
     Check,
     Doctor,
-    /// Manage only AtomHop's signed macOS system extension.
-    #[cfg(target_os = "macos")]
-    Macos {
-        #[arg(value_enum)]
-        action: capture::Action,
+    /// Import a YAML document from stdin. Save only nodes and local settings.
+    Import(config::import::Options),
+    /// Print the last imported node names and settings, without credentials.
+    Profile,
+    /// Start the last successful import.
+    Run {
+        /// Shut down this instance when the parent closes standard input.
+        #[arg(long)]
+        watch_stdin: bool,
+        /// Stream newline-delimited status snapshots for a native client.
+        #[arg(long)]
+        events: bool,
     },
+    /// Print the external provider's temporary profile without starting it.
+    #[cfg(any(target_os = "macos", windows))]
+    BridgeProfile,
     /// Diagnose one path without changing the running selector.
     Probe {
         node: String,
@@ -87,16 +99,9 @@ enum WarpCommand {
 }
 
 fn main() -> std::process::ExitCode {
-    #[cfg(all(target_os = "macos", feature = "macos-capture"))]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--capture-host")) {
-        // SystemExtensions dispatches delegate callbacks on the main queue.
-        // Enter the linked Apple host before starting a Rust executor.
-        unsafe extern "C" {
-            fn atomhop_capture_host() -> !;
-        }
-        // SAFETY: the feature links Host.swift, whose C entry point accepts
-        // no parameters and terminates the process after dispatchMain.
-        unsafe { atomhop_capture_host() }
+    #[cfg(any(target_os = "macos", windows))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--bridge-supervisor")) {
+        return capture::supervise();
     }
     cli_main()
 }
@@ -239,15 +244,39 @@ async fn run(args: Cli) -> anyhow::Result<()> {
             }
         }
         Some(Command::Doctor) => service::doctor(&config::Config::read(&args.config)?).await?,
-        #[cfg(target_os = "macos")]
-        Some(Command::Macos { action }) => capture::manage(action).await?,
-        None => {
+        Some(Command::Import(options)) => {
             let dir = location(args.state_dir, true)?;
+            println!("{}", config::import::run(&dir, options).await?);
+        }
+        Some(Command::Profile) => {
+            let dir = location(args.state_dir, false)?;
+            let cfg = config::Config::parse(&dir.read_profile()?)?;
+            println!("{}", config::import::summary(&cfg));
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        Some(Command::BridgeProfile) => {
+            let c = config::Config::read(&args.config)?;
+            println!("{}", capture::profile(&c.capture, c.port)?);
+        }
+        Some(Command::Run { .. }) | None => {
+            let dir = location(args.state_dir, true)?;
+            let (file, supervised, events) = if let Some(Command::Run {
+                watch_stdin,
+                events,
+            }) = args.command
+            {
+                dir.read_profile()?;
+                (dir.path(config::import::PROFILE), watch_stdin, events)
+            } else {
+                (args.config, false, false)
+            };
             service::serve(
-                args.config,
+                file,
                 dir,
                 args.accept_warp_terms,
                 args.warp_transport,
+                supervised,
+                events,
             )
             .await?;
         }
@@ -282,7 +311,7 @@ async fn run(args: Cli) -> anyhow::Result<()> {
                     info["ingress"].as_str().unwrap_or("none"),
                     info["switch_reason"].as_str().unwrap_or("none"),
                     info["warp"]["state"].as_str().unwrap_or("unknown"),
-                    info["capture"]["verified"]
+                    info["capture"]["phase"].as_str().unwrap_or("unknown")
                 );
             }
         }

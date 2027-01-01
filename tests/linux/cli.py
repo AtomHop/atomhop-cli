@@ -327,6 +327,7 @@ def test(folder, source, isolated, unused_port):
         status = json.loads(call("status", "--json"))
         assert status["connections"]["direct"] == status["connections"]["explicit"] == 2
         assert status["connections"]["rejected"] == 1
+        assert status["traffic"]["uploaded"] == status["traffic"]["downloaded"] == 22
         assert not status["warp"]["in_use"] and not status["capture"]["attached"]
         framing(relay)
         udp_association(relay, False)
@@ -337,6 +338,7 @@ def test(folder, source, isolated, unused_port):
         assert active["service"] == "running" and active["connections"]["udp"] == 2
         assert active["connections"]["explicit"] == 4
         assert active["connections"]["transparent"] == 0
+        assert active["traffic"]["uploaded"] > 22 and active["traffic"]["downloaded"] > 22
         pipelined(relay)
         assert call("stop").strip() == b"stopped"
         assert proc.wait(timeout=8) == 0

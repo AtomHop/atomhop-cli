@@ -1,6 +1,6 @@
 # Compatibility in the CLI preview
 
-The input is an extended Clash-style YAML file. Use a local file with inline `proxies`. The CLI does not fetch subscription URLs, expand remote providers or consume arbitrary configuration accepted by other clients.
+The input is an extended Clash-style YAML file. Use a local file with inline `proxies`. For node-only import from a local document or HTTPS URL, see [import](../README.md). Remote providers and subscription formats without inline YAML nodes are unsupported.
 
 ## Routing
 
@@ -28,4 +28,4 @@ Only HTTP CONNECT, SOCKS5 CONNECT and SOCKS5 UDP ASSOCIATE are supported on the 
 
 The client implements the Cloudflare consumer CONNECT-IP dialect over HTTP/3 datagrams or HTTP/2 capsules. The local tests use ephemeral endpoints and synthetic identities. Their IP stack and proxy traffic run in a loopback-only network namespace. The separate cloud test exercises real registration, mutual TLS, the assigned tunnel addresses and actual exits. These results are reported independently. The local fixture does not establish conformance to every generic MASQUE profile.
 
-The Linux preview supports explicit listeners and selected UID or cgroup capture. The standalone Apple Silicon CLI supports explicit connections. It validates macOS capture YAML offline, but a transparent start requires the signed [Apple system extension package](macos.md). The optional build targets macOS 15 and later. Apple authorization, live flow delivery, Windows WFP and public distribution remain outstanding.
+Linux supports explicit listeners and selected UID or cgroup capture. The Apple Silicon CLI can also ask the separately installed official ProxyBridge CLI to route applications through AtomHop. An exact application selector is a provider match, not a code signature check. See [macOS](macos.md) and [Windows](windows.md) for limitations.

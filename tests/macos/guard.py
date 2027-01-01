@@ -145,15 +145,18 @@ def interrupted(_signum, _frame):
 
 
 def run(args, root):
-    if args.mode != "signed":
-        for program in [args.cli, args.test, args.reference, args.flow]:
-            if program and Path("/Applications") in program.resolve().parents:
-                raise ValueError("use local fixtures, never an installed application in offline modes")
+    for program in [args.cli, args.test, args.reference, args.parser]:
+        if program and Path("/Applications") in program.resolve().parents:
+            raise ValueError("use local fixtures, never an installed application")
     original = baseline(args.watch_pid)
     env = {"PATH": os.environ["PATH"], "HOME": str(root), "TMPDIR": str(root),
            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1",
            "ATOMHOP_LOOPBACK_LAB": "1", "ATOMHOP_STATE_DIR": str(root / "s"),
            "LANG": "en_US.UTF-8"}
+    if args.parser:
+        if args.mode != "cli" or not args.parser.is_file():
+            raise ValueError("provide a local parser only for CLI verification")
+        env["ATOMHOP_PROFILE_PARSER"] = str(args.parser.resolve())
     if args.mode == "watchdog":
         # A TERM-resistant grandchild verifies escalation without using a
         # real client or touching any application outside the new group.
@@ -169,19 +172,6 @@ def run(args, root):
         cmd = [sys.executable, str(Path(__file__).resolve().with_name("performance.py")),
                str(args.cli.resolve()), str(args.count)]
         deadline = args.timeout
-    elif args.mode == "units":
-        if not args.test or not args.test.is_file():
-            raise ValueError("provide the Swift test peer")
-        cmd = [sys.executable, str(Path(__file__).resolve().with_name("reaper.py")), str(args.test.resolve())]
-        deadline = args.timeout
-    elif args.mode == "signed":
-        if not args.trial_clients or not args.reference or args.timeout < 105:
-            raise ValueError("signed mode needs dedicated probe/control binaries, a reference server and >=105 s")
-        clients = args.trial_clients.resolve()
-        cmd = [sys.executable, str(Path(__file__).resolve().with_name("live.py")),
-               str(clients / "probe"), str(clients / "control"), str(args.reference.resolve())]
-        env["ATOMHOP_SIGNED_TRIAL"] = "1"
-        deadline = args.timeout
     else:
         for value in (args.cli, args.test):
             if not value or not value.is_file():
@@ -191,8 +181,6 @@ def run(args, root):
         cmd = [sys.executable, str(Path(__file__).resolve().with_name("verify.py")),
                args.mode, str(args.cli.resolve()), str(args.test.resolve()),
                str(args.reference.resolve()) if args.reference else "-", str(args.count)]
-        if args.flow:
-            cmd.append(str(args.flow.resolve()))
         deadline = args.timeout
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, interrupted)
@@ -261,14 +249,12 @@ if __name__ == "__main__":
     if sys.platform != "darwin" or os.geteuid() == 0 or not __debug__:
         raise SystemExit("requires unprivileged macOS with Python assertions enabled")
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=["watchdog", "cli", "ordinary", "h2", "h3", "units", "perf",
-                                   "flow", "flow-h2", "flow-h3", "rollback", "signed",
+    p.add_argument("mode", choices=["watchdog", "cli", "ordinary", "h2", "h3", "bridge", "perf",
                                    "routing", "routing-base", "bench5", "faultwarp"])
     p.add_argument("--watch-pid", type=int, action="append", default=[])
     p.add_argument("--cli", type=Path)
     p.add_argument("--test", type=Path)
-    p.add_argument("--flow", type=Path)
-    p.add_argument("--trial-clients", type=Path)
+    p.add_argument("--parser", type=Path)
     p.add_argument("--reference", type=Path)
     p.add_argument("--count", type=int, default=100)
     p.add_argument("--timeout", type=int, default=90)

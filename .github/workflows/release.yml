@@ -1,0 +1,38 @@
+name: Publish tested preview
+on:
+  push:
+    tags: ["v*-alpha.*"]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Publish matching successful builds of the main commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$ ]]
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          mkdir artifacts
+          verify_artifact() {
+            local workflow="$1" name="$2" file="$3" run
+            run=$(gh run list --workflow "$workflow" --branch main --commit "$GITHUB_SHA" --event push \
+              --limit 1 --json databaseId,conclusion --jq '.[] | select(.conclusion == "success") | .databaseId')
+            test -n "$run"
+            gh run download "$run" --name "$name" --dir artifacts
+            (cd artifacts && test -s "$file" && test -s "$file.sha256" && \
+              sha256sum "$file" | cmp - "$file.sha256")
+          }
+          verify_artifact linux.yml linux-x86_64-test "atomhop-$TAG-linux-x86_64.tar.gz"
+          verify_artifact macos.yml macos-arm64-cli "atomhop-$TAG-macos-arm64.tar.gz"
+          gh release create "$TAG" --verify-tag --prerelease --title "AtomHop CLI $TAG" \
+            --notes "Native Linux x86-64 and Apple Silicon CLI preview. Linux capture uses cgroup v2. macOS application routing uses the separately installed official ProxyBridge CLI and requires Apple approval. See the README for test coverage and platform limits." \
+            "artifacts/atomhop-$TAG-linux-x86_64.tar.gz" "artifacts/atomhop-$TAG-linux-x86_64.tar.gz.sha256" \
+            "artifacts/atomhop-$TAG-macos-arm64.tar.gz" "artifacts/atomhop-$TAG-macos-arm64.tar.gz.sha256"

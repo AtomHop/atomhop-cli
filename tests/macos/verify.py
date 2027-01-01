@@ -15,17 +15,13 @@ import uuid
 
 tests = Path(__file__).resolve().parents[1]
 clients = tests / "linux"
-mode, cli, test, reference, count, *peer = sys.argv[1:]
+mode, cli, test, reference, count = sys.argv[1:]
 scenario = mode if mode in {"routing", "routing-base", "bench5", "faultwarp"} else None
 if scenario:
     mode = "ordinary"
-has_flow = mode in {"flow", "flow-h2", "flow-h3", "rollback"}
-if has_flow:
-    assert len(peer) == 1 and Path(peer[0]).is_file()
-    import flows
-    fixture = peer[0]
-    original_mode = mode
-    mode = {"flow": "ordinary", "flow-h2": "h2", "flow-h3": "h3", "rollback": "ordinary"}[mode]
+bridge = mode == "bridge"
+if bridge:
+    mode = "ordinary"
 count = int(count)
 root = Path.cwd()
 state = Path(os.environ["ATOMHOP_STATE_DIR"])
@@ -73,25 +69,11 @@ def check_cli():
         "atomhop": {"warp": {"mode": "off"}, "capture": {"mode": "explicit"}}}
     cfg.write_text(json.dumps(conf))
     status = run(cli, "doctor", "-c", cfg)
-    assert "backend=explicit-only" in status and "network_extension=separate-signed-host" in status
+    assert "backend=explicit-only" in status and "provider=external" in status
     # A piped string must never enroll. The command gets no consent flag.
     run(cli, "warp", "init", expected=1, input="no\n")
-    for rule in [{"platform": "macos", "signing-id": "org.example.no-client"},
-                 {"platform": "macos", "signing-id": "com.openai.codex"},
-                 {"platform": "linux", "uid": 19001}]:
-        conf["atomhop"]["capture"] = {"mode": "transparent", "include": [rule]}
-        cfg.write_text(json.dumps(conf))
-        valid = rule.get("signing-id") == "org.example.no-client"
-        run(cli, "check", "-c", cfg, expected=0 if valid else 2)
-        for command in (["doctor"], []):
-            run(cli, *command, "-c", cfg, expected=3 if valid else 2)
-    # Standalone executable in a private directory. This should never reach
-    # the extension API, even when a signed installation exists elsewhere.
-    run(cli, "macos", "inspect", expected=3)
-    if Path(cli).parent.name == "MacOS":
-        # Re-entering the embedded host directly must reject an untrusted
-        # caller before any framework request is submitted.
-        run(cli, "--capture-host", "inspect", expected=4)
+    import bridge_checks
+    bridge_checks.offline(cli, cfg, conf, root, run)
     assert not (state / "control.sock").exists()
     assert not (state / "warp-device.json").exists()
     print("macOS CLI, offline tests, wire peer, mixed YAML, transparent rejection and consent passed")
@@ -130,26 +112,6 @@ def check_matrix():
     run(sys.executable, tests / "fixtures" / "make_lab.py", directory)
     conf = json.loads((directory / "client.yaml").read_bytes())
     server = json.loads((directory / "server.json").read_bytes())
-    if mode == "ordinary" and has_flow:
-        # Validate the signed test's local peer and config without installing
-        # that build or making any live request.
-        import live
-        trial, local = live.peer_config(copy.deepcopy(conf), copy.deepcopy(server), 28304, 38170, 39200, 39300)
-        candidate = directory / "trial-check.json"
-        candidate.write_text(json.dumps(local))
-        run(reference, "check", "-c", candidate)
-        candidate.write_text(json.dumps(trial))
-        run(cli, "check", "-c", candidate)
-        run(cli, "doctor", "-c", candidate, expected=3)
-        for invalid in [
-            {**trial, "rules": ["MATCH,DIRECT"]},
-            {**trial, "mixed-port": 7897},
-            {**trial, "proxies": [{**trial["proxies"][0], "server": "node.test"}]},
-            {**trial, "atomhop": {**trial["atomhop"], "warp": {"mode": "auto"}}},
-        ]:
-            candidate.write_text(json.dumps(invalid))
-            run(cli, "check", "-c", candidate, expected=2)
-        print("fixture live-trial configuration, independent peer and restrictions checked offline")
     cert = (directory / "cert.pem").read_text()
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(directory / "cert.pem", directory / "key.pem")
@@ -186,10 +148,9 @@ def check_matrix():
     port = free_port()
     conf["mixed-port"] = port
     conf["atomhop"]["capture"] = {"mode": "explicit"}
-    if has_flow:
+    if bridge:
         conf["atomhop"]["capture"] = {"mode": "transparent", "include": [
-            {"platform": "macos", "signing-id": "org.example.flow", "team-id": "ABCDEFGHIJ"}]}
-        conf["rules"] = ["DOMAIN,deny.invalid,REJECT", "MATCH,PROXY"]
+            {"platform": "macos", "process": "org.example.fixture"}]}
     conf["atomhop"]["warp"] = {"mode": "required" if via else "off"}
     if scenario:
         limit = {"faultwarp": 2, "bench5": 5}.get(scenario, 3)
@@ -217,7 +178,6 @@ def check_matrix():
     health.listen(64)
     server_proc = None
     daemon = None
-    session = None
     try:
         server_proc = subprocess.Popen([reference, "run", "-c", server_file],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -233,24 +193,21 @@ def check_matrix():
             raise RuntimeError("test server did not listen")
         time.sleep(.2)
         assert server_proc.poll() is None
-        if not via and not has_flow and not scenario:
+        if not via and not bridge and not scenario:
             # Stock binary checks run before the test-only trust anchor is enabled.
             matrix.stock_checks()
-        if has_flow:
-            if original_mode == "rollback":
-                flows.rollback(root, env, test, matrix, conf, port)
-                return
-            session = flows.Session(root, env)
+        if bridge:
+            import bridge_checks
+            bridge_checks.sessions(cli, test, matrix, conf, env, port, cert, labels, request, root)
+            return
         daemon = subprocess.Popen([test, "--ignored", "--nocapture", "service::isolated_daemon"],
                                   env=env, stdout=subprocess.DEVNULL)
         matrix.daemon = daemon
-        if session:
-            session.accept()
         first = matrix.wait_for(lambda v: v["node"] in labels, 13)
         assert first["platform"] == "macos" and first["bind"] == "127.0.0.1"
         assert first["mixed_port"] == port
         assert not first["capture"]["attached"] and not first["capture"]["tun"]
-        assert first["capture"]["backend"] == ("macos-flow-fixture" if session else "explicit-only")
+        assert first["capture"]["backend"] == "explicit-only"
         assert first["warp"]["in_use"] == via
         if scenario:
             import routing
@@ -258,28 +215,12 @@ def check_matrix():
             run(cli, "stop")
             assert daemon.wait(timeout=8) == 0 and not (state / "control.sock").exists()
             return
-        if session:
-            assert first["capture"]["requested"] and not first["capture"]["verified"]
-            n = flows.denied(session)
-            with flows.app(fixture, session, hostname="deny.invalid", invalid=True):
-                pass
-            assert matrix.state()["connections"]["transparent"] == 0
-            print("fixture invalid, stale, protected and rejected flows", n+1, "blocked", flush=True)
         for i, node in enumerate(conf["proxies"]):
             assert server_proc.poll() is None
             name = node["name"]
             run(cli, "use", name, *(["--warp"] if via else []))
             saved = matrix.state()
             assert saved["node"] == name and saved["warp"]["in_use"] == via
-            if session:
-                requests = flows.verify(fixture, session, cert, labels[name], f"192.0.2.{100+i}", count)
-                after = matrix.state()
-                assert not after["capture"]["verified"] and not after["capture"]["attached"]
-                assert after["connections"]["transparent"] >= saved["connections"]["transparent"] + requests + 2
-                assert after["connections"]["explicit"] == saved["connections"]["explicit"]
-                print("verified", json.dumps(dict(mode="flow-" + mode, node=name, count=requests,
-                      udp=True, ipv6=True, system=False)), flush=True)
-                continue
             timings = {}
             for method in ("http", "socks"):
                 before = time.monotonic()
@@ -315,11 +256,7 @@ def check_matrix():
         run(cli, "stop")
         assert daemon.wait(timeout=8) == 0
         assert not (state / "control.sock").exists()
-        if session:
-            session.checked()
     finally:
-        if session:
-            session.close()
         health.close()
         for child in [daemon, server_proc]:
             if child is not None and child.poll() is None:

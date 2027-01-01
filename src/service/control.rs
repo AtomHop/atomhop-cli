@@ -13,10 +13,20 @@ struct Request {
     client: String,
     command: Command,
 }
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+pub(super) type Connection = UnixStream;
+#[cfg(windows)]
+pub(super) type Connection = tokio::net::windows::named_pipe::NamedPipeServer;
+#[cfg(windows)]
+use crate::windows::Listener;
+#[cfg(unix)]
+type Listener = UnixListener;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
     time::timeout,
 };
 
@@ -35,7 +45,12 @@ pub struct Task {
     pub reply: oneshot::Sender<Result<()>>,
 }
 
-pub fn bind(state: &State) -> Result<UnixListener> {
+#[cfg(windows)]
+pub fn bind(state: &State) -> Result<Listener> {
+    Listener::bind(state)
+}
+#[cfg(unix)]
+pub fn bind(state: &State) -> Result<Listener> {
     let path = state.path("control.sock");
     if let Ok(m) = std::fs::symlink_metadata(&path) {
         ensure!(m.file_type().is_socket(), "unsafe control path");
@@ -63,11 +78,12 @@ async fn write<W: tokio::io::AsyncWrite + Unpin, T: Serialize>(mut out: W, data:
     Ok(())
 }
 async fn client(
-    mut socket: UnixStream,
+    mut socket: Connection,
     app: Arc<App>,
     tx: mpsc::Sender<Task>,
     stop: watch::Sender<bool>,
 ) -> Result<()> {
+    #[cfg(unix)]
     ensure!(
         socket.peer_cred()?.uid() == unsafe { libc::geteuid() },
         "unauthorized control peer"
@@ -128,11 +144,13 @@ pub(super) async fn finish(app: &App, result: &Result<()>) {
     }
 }
 pub async fn listen(
-    listener: UnixListener,
+    listener: Listener,
     app: Arc<App>,
     tx: mpsc::Sender<Task>,
     stop: watch::Sender<bool>,
 ) {
+    #[cfg(windows)]
+    let mut listener = listener;
     let permits = Arc::new(tokio::sync::Semaphore::new(32));
     loop {
         let Ok((socket, _)) = listener.accept().await else {
@@ -149,9 +167,13 @@ pub async fn listen(
     }
 }
 pub async fn send(state: &State, command: Command) -> Result<Value> {
+    #[cfg(windows)]
+    let mut socket = crate::windows::connect(state).await?;
+    #[cfg(unix)]
     let mut socket = UnixStream::connect(state.path("control.sock"))
         .await
         .context("AtomHop is not running")?;
+    #[cfg(unix)]
     ensure!(
         socket.peer_cred()?.uid() == unsafe { libc::geteuid() },
         "wrong daemon user"
@@ -180,9 +202,8 @@ pub async fn send(state: &State, command: Command) -> Result<Value> {
             value["service"] == "stopped",
             "missing service stop receipt"
         );
-        // The signed macOS host acknowledges stop only after removing its
-        // exact preference. Allow time for that asynchronous OS operation.
-        let budget = if cfg!(target_os = "macos") { 16 } else { 8 };
+        // The external provider stops asynchronously and has its own receipt.
+        let budget = if cfg!(target_os = "linux") { 8 } else { 18 };
         timeout(Duration::from_secs(budget), async {
             loop {
                 if state.lock("instance.lock").is_ok() {

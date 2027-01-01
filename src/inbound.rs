@@ -201,17 +201,7 @@ impl UdpSessions {
         }
     }
     pub fn send(&mut self, source: SocketAddr, target: Target, cookie: u64, data: Bytes) {
-        self.send_named(source, target, cookie, data, None)
-    }
-    pub fn send_named(
-        &mut self,
-        source: SocketAddr,
-        target: Target,
-        cookie: u64,
-        data: Bytes,
-        hostname: Option<&str>,
-    ) {
-        let Ok(route) = self.app.route_named(&target, None, hostname) else {
+        let Ok(route) = self.app.route(&target, None) else {
             return;
         };
         let key = (source, target.clone(), cookie, route.serial);
@@ -262,12 +252,16 @@ impl UdpSessions {
             loop {
                 tokio::select! {
                     msg=incoming.recv()=>if let Some(data)=msg{
+                        let n=data.len();
                         if pipe.tx.send(data).await.is_err(){break}
+                        app.transferred(false,n);
                         last_tx=Some(Instant::now());
                     }else{break},
                     reply=pipe.rx.recv()=>if let Some(data)=reply{
                         if last_tx.take().is_some_and(|sent|sent.elapsed()<Duration::from_secs(15)){app.activity(&route,transparent);}
+                        let n=data.len();
                         if responses.send((source,target.clone(),cookie,data)).await.is_err(){break}
+                        app.transferred(true,n);
                     }else{break},
                     _=responses.closed()=>break,
                     _=tokio::time::sleep(Duration::from_secs(90))=>break,

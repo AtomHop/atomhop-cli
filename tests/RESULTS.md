@@ -1,8 +1,8 @@
 # AtomHop CLI v0.1.0-alpha.1 test results
 
-Read the [alpha.3 routing and performance report](../docs/performance.zh-CN.md) for the current preview.
+Read the [alpha.3 routing and performance report](../docs/performance.zh-CN.md) for the previous preview.
 
-See [macOS alpha.2 results](macos/RESULTS.md) for the newer bridge, rollback and package checks. The results on this page cover alpha.1 only.
+See [macOS provider results](macos/RESULTS.md) for profile and supervisor checks. The results on this page cover alpha.1 only.
 
 This is a development preview. The measurements below refer to local builds. GitHub Actions produces separate test artifacts. A successful build does not authorize a release.
 

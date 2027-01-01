@@ -6,9 +6,24 @@ A native, TUN-free network layer for AI agents.
 
 AtomHop routes network connections from a local HTTP CONNECT or SOCKS5 client. On Linux, it can also route TCP and UDP from selected UIDs or cgroups, including applications that ignore proxy environment variables. The CLI runs in the foreground. The same executable controls the running instance.
 
-**v0.1.0-alpha.3 development preview for Linux x86-64 and macOS arm64.** The protocol stack, selection logic, Linux socket hooks and WARP client run in Rust. The standalone Mac archive supports explicit loopback clients. An optional [macOS capture package](docs/macos.md) builds a Swift host into the Rust executable and includes a separate Apple Network Extension. Live activation and capture still need a signed test on a clean Mac. No signed installer or Windows release is available.
+**v0.1.0-alpha.4 preview for Apple Silicon and Linux x86-64.** Download the [CLI archives](https://github.com/AtomHop/atomhop-cli/releases/tag/v0.1.0-alpha.4) or use the [Homebrew tap](https://github.com/AtomHop/homebrew-tap). The [macOS application](https://github.com/AtomHop/atomhop-desktop) includes the CLI.
 
-This preview buffers CONNECT headers, compares routes against matching HTTPS targets and cancels stale selection requests. See the [routing and performance results in Chinese](docs/performance.zh-CN.md) for the measurements and their limits.
+| Use | Runtime |
+|---|---|
+| Loopback HTTP CONNECT and SOCKS5 | AtomHop only |
+| Linux UID or cgroup interception | AtomHop with Linux cgroup v2 socket hooks |
+| Selected Mac applications | AtomHop and the official [ProxyBridge CLI](https://proxybridge.interceptsuite.com/docs/macos-cli/) |
+| Windows applications | External CLI integration in source, pending Windows validation. No Windows binary is published. |
+
+The five protocol clients, WARP, selection logic and Linux hooks run in Rust. AtomHop ships no Apple system extension, Windows interception driver or ProxyBridge binary. The last [routing and performance measurements](docs/performance.zh-CN.md) are from alpha.3.
+
+```sh
+brew install atomhop/tap/atomhop
+atomhop import < ./nodes.yaml
+atomhop run
+```
+
+`import` reads inline `proxies` from stdin and builds an independent local profile on port 17897. It ignores source rules, proxy groups, WARP settings and application selectors. Use `atomhop import --url-stdin < "$HOME/.private-subscription-url"` for a private file holding one HTTPS URL. Redirects and input over 4 MiB are refused. Keep the URL file private. Failed imports leave the saved profile in place. `atomhop profile` lists names without credentials. `atomhop run` uses the saved profile. The following example uses a complete local configuration instead.
 
 ## Start on Linux or macOS
 
@@ -59,12 +74,12 @@ The acceptance flag also works on the foreground command. In auto mode a running
 - VLESS with TLS or REALITY and optional Vision, Hysteria 2, AnyTLS, Trojan and VMess AEAD. See the [compatibility table](docs/compatibility.md) for combination limits.
 - One managed select group, ordered rules and a last verified route. Read the [Linux guide](docs/linux.md) for timing, status fields, DNS behavior and operational boundaries.
 - Linux cgroup v2 socket hooks with process-owned links. The service creates no TUN, routing table or global proxy setting.
-- A macOS 15+ system extension for selected signed applications. It checks the source UID and code identity, passes TCP and UDP to the Rust core and withdraws on lease expiry. Its install and trial commands are documented in the [macOS guide](docs/macos.md).
+- A supervised external provider session for selected applications. See [Apple Silicon](docs/macos.md) and [Windows](docs/windows.md) for platform requirements, safety limits and receipt semantics.
 - A test-only independent reference server supplied by the tester, isolated TLS sites and HTTP/2 and HTTP/3 MASQUE fixtures. See [testing](docs/testing.md) and the [validation record](docs/validation.md) in the source tree.
 
 ## Build
 
-Use Rust 1.90.0, Python 3 and Git. Cargo.lock pins the dependencies. Workflows produce test artifacts only. Linux needs a musl C compiler. On Apple Silicon use Xcode command line tools and `bash scripts/build-macos.sh`. Run the following on a Linux build host.
+Use Rust 1.90.0, Python 3 and Git. Cargo.lock pins the dependencies. Branch workflows build test artifacts. Preview tags publish the corresponding successful main builds. Linux needs a musl C compiler. On Apple Silicon use Xcode command line tools and `bash scripts/build-macos.sh`. Run the following on a Linux build host.
 
 ```sh
 rustup target add x86_64-unknown-linux-musl

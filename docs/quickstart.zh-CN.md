@@ -1,6 +1,19 @@
 # AtomHop CLI 快速上手
 
-Linux x86-64 与 Apple Silicon 的单文件预览包均可解压运行。Mac 的单文件版提供回环 HTTP 和 SOCKS5 入口。macOS 15 及以上另有一个包含原生系统扩展的安装包构建方案，真实签名和系统接管仍待验收。请先阅读 [macOS 隔离与安装说明](macos.md)。协议、选路和 WARP 在 Rust 核心中运行，无需安装其他代理程序。
+Linux x86-64 和 Apple Silicon 都可单独运行 CLI。Linux 的 UID 与 cgroup 接管由 Rust 实现。Mac 的应用接管另需官方 ProxyBridge。要用图形界面，可安装 [AtomHop Desktop](https://github.com/AtomHop/atomhop-desktop)。已有其他网络工具时，请先读 [Mac 接管说明](macos.md)。
+
+## 直接导入节点
+
+```sh
+brew install atomhop/tap/atomhop
+atomhop import < ./nodes.yaml
+atomhop profile
+atomhop run
+```
+
+订阅地址可通过 `atomhop import --url-stdin < "$HOME/.private-subscription-url"` 读取。该文件只放一个 HTTPS 地址，权限设为 0600。导入只保留有效节点，不沿用来源里的接管、分流和 WARP 设置。默认监听 127.0.0.1 的 17897 端口。需要其他端口时，在导入时加 `--mixed-port`。下载不跟随跳转，最多接收 4 MiB。失败会保留上次成功的导入。停止实例后再更新。
+
+Mac 可以用 `atomhop import --reuse --app org.example.agent --trial-seconds 30` 复用上次的节点，只在本次配置中接管一个指定应用。启动前先关闭会冲突的代理。在依赖现有代理的电脑上请继续使用显式模式。要取消接管，停止后运行 `atomhop import --reuse`。
 
 ## 先试一个节点
 
@@ -16,7 +29,7 @@ install -m 600 examples/basic.yaml "$HOME/atomhop.yaml"
 ./atomhop -c "$HOME/atomhop.yaml"
 ```
 
-`check` 只读配置。按原始序号检查被跳过的条目及字段。无效的组引用、重名或没有可用节点会阻止启动。当前支持内联 `proxies` 的本地 YAML，暂不下载订阅地址。把数字样式的密码、UUID、短 ID 等值用引号括起来。
+`check` 只读配置。按原始序号检查被跳过的条目及字段。无效的组引用、重名或没有可用节点会阻止启动。直接用 `-c` 启动时要求完整本地配置。把数字样式的密码、UUID、短 ID 等值用引号括起来。
 
 `doctor` 预检端口与权限。示例使用 `127.0.0.1:7897`，如果已占用，请为测试实例选择另一个端口。显式代理不要求管理员权限，开放的回环端口可供同一主机的其他本地账号访问。
 

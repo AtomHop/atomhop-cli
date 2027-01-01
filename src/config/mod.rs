@@ -1,4 +1,5 @@
 mod credentials;
+pub mod import;
 pub(crate) mod node;
 use crate::target::Target;
 use anyhow::{Context, Result, bail, ensure};
@@ -37,76 +38,12 @@ pub struct Capture {
     pub scope: Option<String>,
     pub uids: Vec<u32>,
     pub cgroups: Vec<String>,
-    #[cfg(target_os = "macos")]
-    pub applications: Vec<Application>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
+    pub applications: Vec<String>,
+    #[cfg(any(target_os = "macos", windows))]
     pub trial_seconds: Option<u16>,
 }
-#[cfg(target_os = "macos")]
-#[derive(Clone, PartialEq, Eq, Serialize, Debug)]
-pub struct Application {
-    pub signing_id: String,
-    pub team_id: Option<String>,
-}
 
-#[cfg(target_os = "macos")]
-pub const PROBE_ID: &str = "io.atomhop.capture.probe";
-
-#[cfg(target_os = "macos")]
-impl Application {
-    fn parse(m: &V) -> Result<Self> {
-        ensure!(
-            node::allowed(
-                m.as_mapping().context("capture.include")?,
-                &["platform", "signing-id", "team-id"]
-            ),
-            "unknown macOS match"
-        );
-        let id = m["signing-id"].as_str().context("expected signing-id")?;
-        let lower = id.to_ascii_lowercase();
-        ensure!(
-            id.len() <= 255
-                && id.contains('.')
-                && id
-                    .split('.')
-                    .all(|p| !p.is_empty()
-                        && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-                && (id == PROBE_ID
-                    || ![
-                        "io.atomhop.",
-                        "com.apple.",
-                        "com.openai.",
-                        "com.interceptsuite.",
-                        "com.mplab.dihomo"
-                    ]
-                    .iter()
-                    .any(|p| lower.starts_with(p)))
-                && !matches!(
-                    lower.rsplit('.').next(),
-                    Some("ssh" | "sshd" | "dihomo" | "proxybridge" | "mihomo" | "atomhop")
-                ),
-            "invalid or protected signing-id"
-        );
-        let team_id = m
-            .get("team-id")
-            .map(|v| {
-                let team = v.as_str().context("invalid team-id")?;
-                ensure!(
-                    team.len() == 10
-                        && team
-                            .bytes()
-                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()),
-                    "invalid team-id"
-                );
-                Ok::<_, anyhow::Error>(team.to_owned())
-            })
-            .transpose()?;
-        Ok(Self {
-            signing_id: id.into(),
-            team_id,
-        })
-    }
-}
 // A scope constrains which applications we may capture. Never normalize a
 // malformed subtree to its parent or silently expand it to the cgroup root.
 fn valid_subtree(path: &str) -> bool {
@@ -119,9 +56,9 @@ fn valid_subtree(path: &str) -> bool {
 
 impl Capture {
     pub fn transparent(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         return !self.applications.is_empty();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         {
             !self.uids.is_empty() || !self.cgroups.is_empty()
         }
@@ -151,10 +88,10 @@ impl Capture {
             Some("transparent") => {}
             _ => bail!("unknown capture mode"),
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         ensure!(
             v.get("trial-seconds").is_none(),
-            "trial-seconds requires macOS"
+            "trial-seconds requires an external provider"
         );
         if let Some(scope) = v.get("scope") {
             let path = scope.as_str().context("capture.scope")?;
@@ -196,21 +133,20 @@ impl Capture {
                         c.cgroups.push(path.into());
                     }
                 }
-                Some("macos") => {
-                    #[cfg(target_os = "macos")]
-                    {
-                        let app = Application::parse(m)?;
+                Some("macos" | "windows") => {
+                    #[cfg(any(target_os = "macos", windows))]
+                    if m["platform"].as_str() == Some(std::env::consts::OS) {
                         ensure!(
-                            !c.applications
-                                .iter()
-                                .any(|a| a.signing_id == app.signing_id),
-                            "duplicate signing-id"
+                            node::allowed(
+                                m.as_mapping().context("capture.include")?,
+                                &["platform", "process"]
+                            ),
+                            "use an exact process selector; identity constraints cannot be translated"
                         );
-                        c.applications.push(app);
-                        ensure!(c.applications.len() <= 32, "too many capture selectors");
+                        let name = m["process"].as_str().context("capture.process required")?;
+                        c.applications.push(name.to_owned());
                     }
                 }
-                Some("windows") => {}
                 _ => bail!("unknown capture platform"),
             }
         }
@@ -218,32 +154,23 @@ impl Capture {
         c.uids.dedup();
         c.cgroups.sort();
         c.cgroups.dedup();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
-            ensure!(c.transparent(), "no macOS signing-id target");
-            c.applications
-                .sort_by(|a, b| a.signing_id.cmp(&b.signing_id));
+            crate::capture::validate_targets(&c.applications)?;
+            c.applications.sort_unstable();
             if let Some(raw) = v.get("trial-seconds") {
-                let seconds = raw
-                    .as_u64()
-                    .filter(|s| (10..=120).contains(s))
-                    .context("trial-seconds must be 10 through 120")?;
-                ensure!(
-                    c.applications.len() == 1 && c.applications[0].signing_id == PROBE_ID,
-                    "a trial can only capture the AtomHop probe"
-                );
-                c.trial_seconds = Some(seconds as u16);
-            } else {
-                ensure!(
-                    c.applications.iter().all(|a| a.signing_id != PROBE_ID),
-                    "the AtomHop probe requires trial-seconds"
+                c.trial_seconds = Some(
+                    raw.as_u64()
+                        .filter(|s| (10..=120).contains(s))
+                        .context("trial-seconds must be 10 through 120")?
+                        as u16,
                 );
             }
             c.uids.clear();
             c.cgroups.clear();
             c.scope = None;
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         ensure!(c.transparent(), "no Linux capture target");
         ensure!(
             c.uids.len() + c.cgroups.len() <= 32,
@@ -254,6 +181,7 @@ impl Capture {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(clap::ValueEnum)]
 pub enum WarpMode {
     Off,
     Auto,
@@ -505,20 +433,11 @@ impl Config {
                 "rules must end in MATCH"
             );
         }
-        #[cfg(target_os = "macos")]
-        if capture.trial_seconds.is_some() {
-            ensure!(
-                warp == WarpMode::Off
-                    && port >= 1024
-                    && !matches!(port, 7890 | 7897 | 9090)
-                    && skipped.is_empty()
-                    && nodes
-                        .iter()
-                        .all(|n| n.addr.ip().is_some_and(|ip| ip.is_loopback()))
-                    && rules.iter().all(|rule| rule.action != Decision::Direct),
-                "a trial requires local test nodes, a separate port, WARP off and no DIRECT rules"
-            );
-        }
+        #[cfg(any(target_os = "macos", windows))]
+        ensure!(
+            !capture.transparent() || port >= 1024,
+            "capture needs an unprivileged mixed port"
+        );
         Ok(Self {
             port,
             nodes,
@@ -531,14 +450,9 @@ impl Config {
         })
     }
     pub fn decide(&self, target: &Target) -> Decision {
-        self.decide_named(target, None)
-    }
-    // A hostname supplied by macOS is a policy hint. Always dial the original
-    // destination and preserve the order of IP, name and port rules.
-    pub fn decide_named(&self, target: &Target, hostname: Option<&str>) -> Decision {
         let ip = target.ip();
-        let domain = ip.is_none() || hostname.is_some();
-        let name = hostname.unwrap_or(&target.host).trim_end_matches('.');
+        let domain = ip.is_none();
+        let name = target.host.trim_end_matches('.');
         for rule in &self.rules {
             let matches = match &rule.test {
                 Matcher::All => true,

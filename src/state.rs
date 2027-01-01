@@ -16,6 +16,11 @@ pub fn default_path() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("ATOMHOP_STATE_DIR") {
         return Ok(dir.into());
     }
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .context("specify --state-dir")?;
+    #[cfg(unix)]
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state")))
@@ -32,6 +37,11 @@ fn private_file(path: &Path, create: bool) -> Result<File> {
     #[cfg(unix)]
     opts.mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let f = opts.open(path)?;
     let m = f.metadata()?;
     ensure!(m.is_file(), "unexpected state file type");
@@ -45,6 +55,9 @@ fn private_file(path: &Path, create: bool) -> Result<File> {
 
 impl State {
     pub fn open(path: PathBuf, create: bool) -> Result<Self> {
+        #[cfg(windows)]
+        crate::windows::state_directory(&path, create)?;
+        #[cfg(unix)]
         if create {
             let mut b = fs::DirBuilder::new();
             #[cfg(unix)]
@@ -69,6 +82,15 @@ impl State {
         let f = private_file(&self.path(name), true)?;
         fs2::FileExt::try_lock_exclusive(&f).context("another instance holds this lock")?;
         Ok(f)
+    }
+
+    pub fn read_profile(&self) -> Result<Vec<u8>> {
+        let input = private_file(&self.path(crate::config::import::PROFILE), false)
+            .context("no private import available")?;
+        let mut bytes = Vec::new();
+        input.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 4 * 1024 * 1024, "profile exceeds 4 MiB");
+        Ok(bytes)
     }
 
     pub fn load<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {

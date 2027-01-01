@@ -83,6 +83,9 @@ pub struct Ticket {
 }
 #[derive(Default)]
 struct Counts {
+    uploaded: AtomicU64,
+    downloaded: AtomicU64,
+    active_tcp: AtomicU64,
     explicit: AtomicU64,
     transparent: AtomicU64,
     udp: AtomicU64,
@@ -97,7 +100,7 @@ pub struct App {
     view: RwLock<View>,
     stats: Counts,
     tickets: Mutex<HashMap<SocketAddr, Ticket>>,
-    stop_receipts: Mutex<Vec<tokio::net::UnixStream>>,
+    stop_receipts: Mutex<Vec<control::Connection>>,
     state: State,
     file: PathBuf,
     epoch: AtomicU64,
@@ -106,6 +109,12 @@ impl App {
     fn current(&self) -> View {
         self.view.read().unwrap().clone()
     }
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn verified_config(&self) -> Option<Arc<Config>> {
+        let v = self.view.read().unwrap();
+        (v.online && v.active.is_some()).then(|| v.gateway.cfg.clone())
+    }
+
     pub fn reserve(
         &self,
         key: SocketAddr,
@@ -129,14 +138,6 @@ impl App {
         self.tickets.lock().unwrap().remove(&key)
     }
     pub fn route(&self, target: &Target, ticket: Option<Ticket>) -> Result<Route> {
-        self.route_named(target, ticket, None)
-    }
-    pub fn route_named(
-        &self,
-        target: &Target,
-        ticket: Option<Ticket>,
-        hostname: Option<&str>,
-    ) -> Result<Route> {
         let view = self.view.read().unwrap();
         if let Some(t) = ticket {
             ensure!(target == &t.target, "probe target mismatch");
@@ -153,7 +154,7 @@ impl App {
             });
         }
         let gateway = &view.gateway;
-        let path = match gateway.cfg.decide_named(target, hostname) {
+        let path = match gateway.cfg.decide(target) {
             Decision::Direct => None,
             Decision::Group if view.active.is_some() => view.active,
             Decision::Fixed(index) if view.active.is_some_and(|p| p.index == index) => view.active,
@@ -183,6 +184,14 @@ impl App {
         if route.path.is_none() {
             self.stats.direct.fetch_add(1, Relaxed);
         }
+    }
+    pub fn transferred(&self, down: bool, n: usize) {
+        let counter = if down {
+            &self.stats.downloaded
+        } else {
+            &self.stats.uploaded
+        };
+        counter.fetch_add(n as u64, Relaxed);
     }
     pub fn activity(&self, route: &Route, transparent: bool) {
         let view = self.view.read().unwrap();
@@ -217,6 +226,9 @@ impl App {
         transparent: bool,
         io: &'a mut BoxIo,
     ) -> Observed<'a> {
+        if !probe {
+            self.stats.active_tcp.fetch_add(1, Relaxed);
+        }
         Observed {
             app: self,
             route,
@@ -251,7 +263,10 @@ impl App {
                 "identity_ready":matches!(v.warp_status, "identity_ready" | "tunnel_ready" | "tunnel_retry" | "data_retry"),
                 "healthy_candidates":v.warp_candidates,"in_use":warp_active},
             "capture":{"backend":crate::capture::backend(&c.capture),"requested":c.capture.transparent(),"attached":v.captured,"targets":c.capture,
-                "verified":v.captured&&s.transparent_verified.load(Relaxed)==v.serial,"tun":false},
+                "verified":v.captured&&s.transparent_verified.load(Relaxed)==v.serial,"tun":false,
+                "phase":if !c.capture.transparent(){"explicit"}else if v.captured{"attached"}else if v.active.is_none(){"waiting_for_route"}else{"starting"}},
+            "traffic":{"uploaded":s.uploaded.load(Relaxed),"downloaded":s.downloaded.load(Relaxed),
+                "active_tcp":s.active_tcp.load(Relaxed)},
             "connections":{"explicit":s.explicit.load(Relaxed),"transparent":s.transparent.load(Relaxed),
                 "udp":s.udp.load(Relaxed),"direct":s.direct.load(Relaxed),"rejected":s.reject.load(Relaxed)}
         })
@@ -270,11 +285,19 @@ pub struct Observed<'a> {
     wrote_at: u64,
     reported_at: u64,
 }
+impl Drop for Observed<'_> {
+    fn drop(&mut self) {
+        if !self.disabled {
+            self.app.stats.active_tcp.fetch_sub(1, Relaxed);
+        }
+    }
+}
 impl Observed<'_> {
-    fn note(&mut self, read: bool) {
+    fn note(&mut self, read: bool, n: usize) {
         if self.disabled {
             return;
         }
+        self.app.transferred(read, n);
         let now = epoch();
         if read {
             self.read_at = now
@@ -298,7 +321,7 @@ impl AsyncRead for Observed<'_> {
         let len = b.filled().len();
         let r = Pin::new(&mut *self.io).poll_read(cx, b);
         if b.filled().len() > len {
-            self.note(true)
+            self.note(true, b.filled().len() - len)
         }
         r
     }
@@ -310,8 +333,10 @@ impl AsyncWrite for Observed<'_> {
         b: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let r = Pin::new(&mut *self.io).poll_write(cx, b);
-        if matches!(r,Poll::Ready(Ok(n)) if n>0) {
-            self.note(false)
+        if let Poll::Ready(Ok(n)) = r
+            && n > 0
+        {
+            self.note(false, n)
         }
         r
     }
@@ -323,21 +348,79 @@ impl AsyncWrite for Observed<'_> {
     }
 }
 
+// The desktop holds the write end of an anonymous pipe, including during
+// startup. A closed pipe can only stop this instance, never a pre-existing one.
+fn watch_owner(enabled: bool) -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
+    if enabled {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut input = std::io::stdin().lock();
+            while matches!(input.read(&mut [0; 1]), Ok(1)) {}
+            let _ = tx.send(true);
+        });
+    } else {
+        // Keep one sender for the lifetime of the consumer.
+        tokio::spawn(async move {
+            tx.closed().await;
+        });
+    }
+    rx
+}
+
+async fn terminate() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        tokio::select! { _=term.recv()=>{}, _=hangup.recv()=>{} }
+    }
+    #[cfg(windows)]
+    tokio::signal::windows::ctrl_break()?.recv().await;
+    Ok(())
+}
+
+// Keep the native interface off the hot path. The owned service writes
+// directly to its parent. Idle applications do not spawn polling CLIs.
+async fn events(app: Arc<App>) {
+    use tokio::io::AsyncWriteExt;
+    let mut sink = tokio::io::stdout();
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut previous = Vec::new();
+    loop {
+        ticker.tick().await;
+        let Ok(mut frame) = serde_json::to_vec(&app.status()) else {
+            return;
+        };
+        frame.push(b'\n');
+        if frame == previous {
+            continue;
+        }
+        if sink.write_all(&frame).await.is_err() || sink.flush().await.is_err() {
+            return;
+        }
+        previous = frame;
+    }
+}
 pub async fn serve(
     file: PathBuf,
     state: State,
     consent: bool,
     transport: warp::Transport,
+    supervised: bool,
+    stream: bool,
 ) -> Result<()> {
     let _guard = state.lock("instance.lock")?;
     let cfg = Config::read(&file)?;
     cfg.report_skipped();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let mut capture = crate::capture::Controller::prepare(&cfg.capture).await?;
     let listener = TcpListener::bind((inbound::LOCAL, cfg.port))
         .await
         .context("mixed listener unavailable")?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     let mut capture = crate::capture::Controller::prepare(&cfg.capture).await?;
     let warp_mode = cfg.warp;
     let consent = warp_mode != WarpMode::Off && warp::enroll::confirm(&state, consent);
@@ -403,14 +486,18 @@ pub async fn serve(
     let service = tokio::spawn(inbound::serve(listener, app.clone(), shutdown.clone()));
     let controller = tokio::spawn(control::listen(listen, app.clone(), tx, stop.clone()));
     let background = tokio::spawn(driver::run(app.clone(), rx, consent));
+    let event_task = stream.then(|| tokio::spawn(events(app.clone())));
     let mut done = shutdown;
+    let mut owner = watch_owner(supervised);
     // Run teardown even on rejected permissions, partial startup or host loss.
     let result: Result<()> = async {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let term = terminate();
+        tokio::pin!(term);
         tokio::select! {
             ready=capture.attach(app.clone(), done.clone())=>ready?,
             _=done.changed()=>return Ok(()),
-            _=term.recv()=>return Ok(()),
+            _=owner.changed()=>return Ok(()),
+            result=&mut term=>return result,
             _=tokio::signal::ctrl_c()=>return Ok(()),
         }
         let active = app.current().gateway.cfg.capture.transparent();
@@ -418,7 +505,8 @@ pub async fn serve(
         tokio::select! {
             biased;
             _=done.changed()=>Ok(()),
-            _=term.recv()=>Ok(()),
+            _=owner.changed()=>Ok(()),
+            result=&mut term=>result,
             _=tokio::signal::ctrl_c()=>Ok(()),
             result=capture.monitor()=>result,
         }
@@ -427,11 +515,15 @@ pub async fn serve(
     app.view.write().unwrap().captured = false;
     capture.detach();
     let _ = stop.send(true);
+    if let Some(task) = event_task {
+        task.abort();
+    }
     background.abort();
     controller.abort();
     let (_, cleanup) = tokio::join!(service, capture.drain());
+    #[cfg(unix)]
     let _ = std::fs::remove_file(app.state.path("control.sock"));
-    control::finish(&app, &cleanup).await;
+    control::finish(&app, if cleanup.is_err() { &cleanup } else { &result }).await;
     cleanup?;
     result
 }
@@ -449,12 +541,12 @@ pub async fn doctor(c: &Config) -> Result<()> {
         c.port,
         c.nodes.len()
     );
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     crate::capture::doctor(&c.capture).await?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     crate::capture::doctor(&c.capture)?;
     println!(
-        "capture={} backend={} {} requested_permissions=ok",
+        "capture={} backend={} {} preflight=ok",
         if c.capture.transparent() {
             "transparent"
         } else {
@@ -482,7 +574,7 @@ async fn isolated_daemon() {
     if std::env::var_os("LAB_MASQUE").is_some() {
         #[cfg(target_os = "linux")]
         let dual = false;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let dual = std::env::var("LAB_DUAL_INGRESS").as_deref() == Ok("1");
         if dual {
             assert_eq!(c.warp, WarpMode::Auto);
@@ -500,7 +592,7 @@ async fn isolated_daemon() {
             );
             #[cfg(target_os = "linux")]
             assert_eq!(c.warp, WarpMode::Auto);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             assert_eq!(c.warp, WarpMode::Required);
         }
         warp::stack::lab::start(&state).await.unwrap();
@@ -513,19 +605,13 @@ async fn isolated_daemon() {
         assert_eq!(c.warp, WarpMode::Off);
         assert!(c.nodes.iter().all(|n| n.addr.host == "127.0.0.1"));
     }
-    let result = serve(file, state, false, transport).await;
-    #[cfg(target_os = "macos")]
-    if let Ok(expected) = std::env::var("ATOMHOP_FLOW_FAILURE") {
-        let err = result.expect_err("fixture must reject capture");
-        assert_eq!(error::classify(&err), expected.parse::<u8>().unwrap());
-        return;
-    }
+    let result = serve(file, state, false, transport, false, false).await;
     result.unwrap();
 }
 #[cfg(test)]
 fn ensure_isolated() {
     assert!(std::env::var_os("ATOMHOP_TEST_PIN").is_some());
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     assert_eq!(std::env::var("ATOMHOP_LOOPBACK_LAB").as_deref(), Ok("1"));
     #[cfg(target_os = "linux")]
     assert_eq!(

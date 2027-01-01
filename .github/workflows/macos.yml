@@ -28,11 +28,10 @@ jobs:
       - name: Check source
         run: |
           cargo fmt --all -- --check
-          rustfmt --edition 2024 --check src/capture/macos.rs
-          rustfmt --edition 2024 --check tests/macos/probe.rs
+          rustfmt --edition 2024 --check src/capture/external.rs src/windows.rs
           cargo clippy --locked --all-targets -- -D warnings
-          MACOSX_DEPLOYMENT_TARGET=15.0 cargo clippy --locked --features macos-capture --all-targets -- -D warnings
-          python3 tests/macos/package_checks.py
+      - name: Build the independent profile parser
+        run: bash scripts/build-profile-check.sh dist/parser
       - name: Build an ad-hoc signed local test package
         run: |
           bash scripts/build-macos.sh
@@ -42,12 +41,6 @@ jobs:
           cd atomhop-*/
           shasum -a 256 -c SHA256SUMS
           codesign --verify --strict atomhop
-      - name: Build and inspect a non-installable macOS package
-        run: |
-          bash scripts/build-macos-capture.sh --check dist/capture
-          bash scripts/build-macos-fixtures.sh dist/fixtures
-          bash scripts/build-macos-probes.sh --check dist/clients
-          codesign --verify --deep --strict "dist/capture/AtomHop Capture.app"
       - name: Test under the loopback guard
         run: |
           set -euo pipefail
@@ -56,11 +49,10 @@ jobs:
           items = (json.loads(line) for line in sys.stdin)
           print(next(t["executable"] for t in items if t.get("executable") and t["target"]["name"] == "atomhop" and t["profile"]["test"]))')
           python3 tests/macos/guard.py watchdog
-          python3 tests/macos/guard.py units --test dist/fixtures/FlowFixture
-          python3 tests/macos/guard.py cli --cli dist/atomhop-*/atomhop --test "$test_bin"
+          python3 tests/macos/guard.py cli --cli dist/atomhop-*/atomhop --test "$test_bin" --parser dist/parser/profile-check
           python3 tests/macos/guard.py perf --cli dist/atomhop-*/atomhop --count 20
           reference=$(python3 tests/fixtures/ci_server.py)
-          for mode in ordinary h2 h3 bench5 routing; do
+          for mode in ordinary h2 h3 bridge bench5 routing; do
             python3 tests/macos/guard.py "$mode" --cli dist/atomhop-*/atomhop --test "$test_bin" \
               --reference "$reference" --count 5 --timeout 150
           done
@@ -68,18 +60,11 @@ jobs:
             python3 tests/macos/guard.py faultwarp --cli dist/atomhop-*/atomhop --test "$test_bin" \
               --reference "$reference" --timeout 310
           fi
-          binary="dist/capture/AtomHop Capture.app/Contents/MacOS/atomhop"
-          python3 tests/macos/guard.py cli --cli "$binary" --test "$test_bin"
-          for mode in rollback flow flow-h2 flow-h3; do
-            python3 tests/macos/guard.py "$mode" --cli "$binary" --test "$test_bin" \
-              --reference "$reference" --flow dist/fixtures/FlowFixture --count 5 --timeout 155
-          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: macos-arm64-explicit-test
+          name: macos-arm64-cli
           path: |
             dist/*.tar.gz
             dist/*.sha256
-            dist/capture/capture-layout.json
           if-no-files-found: error
           retention-days: 14
