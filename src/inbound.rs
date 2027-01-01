@@ -21,6 +21,9 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+#[cfg(target_os = "macos")]
+mod hello;
+const SOCKS_OK: [u8; 10] = [5, 0, 0, 1, 127, 0, 0, 1, 0, 0];
 pub const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const SETUP: Duration = Duration::from_secs(12);
 enum Request {
@@ -105,6 +108,10 @@ async fn accept(client: TcpStream, app: Arc<App>) -> Result<()> {
             associate(client, port, app).await
         }
         Request::Connect(target, socks) => {
+            #[cfg(target_os = "macos")]
+            if socks && ticket.is_none() && hello::eligible(&target) && app.provider_listener() {
+                return hello::connect(client, app, target).await;
+            }
             let verification = ticket.is_some();
             let app = if verification { app } else { app.effective() };
             let route = match app.route(&target, ticket) {
@@ -131,7 +138,7 @@ async fn accept(client: TcpStream, app: Arc<App>) -> Result<()> {
                 }
             };
             if socks {
-                client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await?;
+                client.write_all(&SOCKS_OK).await?;
             } else {
                 client
                     .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")

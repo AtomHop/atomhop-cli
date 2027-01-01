@@ -901,11 +901,28 @@ mod tests {
         session.apply(&lib, &nodes);
         assert!(sys.route(&target, None)?.path.is_none());
         assert!(agent.route(&target, None)?.path.is_some());
+        // ProxyBridge may deliver only the address on a DNS cache hit.
+        // A visible TLS hostname restores policy matching without rewriting
+        // direct destinations or weakening a dedicated route.
+        let address = Target::new("8.8.8.8", 443)?;
+        let listed = Target::new("github.com", 443)?;
+        let other = Target::new("example.test", 443)?;
+        let (r, dst) = sys.provider_route(&address, Some(&listed))?;
+        assert_eq!(r.path, Some(Path::plain(0)));
+        assert_eq!(dst, &listed);
+        let (r, dst) = sys.provider_route(&address, Some(&other))?;
+        assert!(r.path.is_none());
+        assert_eq!(dst, &address);
+        let (r, dst) = agent.provider_route(&address, Some(&other))?;
+        assert!(r.path.is_some());
+        assert_eq!(dst, &other);
         lib.set_group("agent", Some(vec![]))?;
         session.apply(&lib, &nodes);
         for host in ["example.test", "github.com", "8.8.8.8"] {
             assert!(agent.route(&Target::new(host, 22)?, None).is_err());
         }
+        assert!(agent.provider_route(&address, Some(&listed)).is_err());
+        assert!(agent.provider_route(&address, Some(&other)).is_err());
         assert!(marker(ports[1], "trojan").await.is_err());
         assert_eq!(sys.current().active, Some(Path::plain(0)));
         lib.level = Level::Full;

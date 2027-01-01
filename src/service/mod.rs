@@ -80,6 +80,14 @@ struct View {
     captured: bool,
 }
 impl View {
+    fn decide(&self, target: &Target) -> Decision {
+        match &self.rules {
+            Some((policy, level, dedicated)) => {
+                policy.read().unwrap().decide(*level, *dedicated, target)
+            }
+            None => self.gateway.cfg.decide(target),
+        }
+    }
     fn name(&self, p: Path) -> &str {
         &self.gateway.cfg.nodes[p.index].name
     }
@@ -154,6 +162,43 @@ impl App {
     pub fn take_ticket(&self, key: SocketAddr) -> Option<Ticket> {
         self.tickets.lock().unwrap().remove(&key)
     }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn provider_listener(&self) -> bool {
+        let view = self.view.read().unwrap();
+        view.rules.is_some() || view.gateway.cfg.capture.transparent()
+    }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn provider_route<'a>(
+        &self,
+        ip: &'a Target,
+        hint: Option<&'a Target>,
+    ) -> Result<(Route, &'a Target)> {
+        let view = self.view.read().unwrap();
+        let Some(name) = hint else {
+            return self
+                .route_locked(&view, ip, view.decide(ip))
+                .map(|r| (r, ip));
+        };
+        // Preserve fixed IP routes, rejections and explicit CLI bypasses.
+        // For System Route an otherwise unmatched IP may match by name.
+        let (before, after) = match &view.rules {
+            Some((policy, level, dedicated)) => {
+                let policy = policy.read().unwrap();
+                (
+                    policy.decide(*level, *dedicated, ip),
+                    policy.decide(*level, *dedicated, name),
+                )
+            }
+            None => (view.gateway.cfg.decide(ip), view.gateway.cfg.decide(name)),
+        };
+        let (target, decision) = match (before, after) {
+            (Decision::Group, Decision::Group | Decision::Reject) => (name, after),
+            (Decision::Direct, Decision::Group) if view.rules.is_some() => (name, after),
+            _ => (ip, before),
+        };
+        self.route_locked(&view, target, decision)
+            .map(|r| (r, target))
+    }
     pub fn route(&self, target: &Target, ticket: Option<Ticket>) -> Result<Route> {
         let view = self.view.read().unwrap();
         if let Some(t) = ticket {
@@ -170,13 +215,10 @@ impl App {
                 serial: view.serial,
             });
         }
+        self.route_locked(&view, target, view.decide(target))
+    }
+    fn route_locked(&self, view: &View, target: &Target, decision: Decision) -> Result<Route> {
         let gateway = &view.gateway;
-        let decision = match &view.rules {
-            Some((policy, level, dedicated)) => {
-                policy.read().unwrap().decide(*level, *dedicated, target)
-            }
-            None => gateway.cfg.decide(target),
-        };
         let path = match decision {
             Decision::Direct => None,
             Decision::Group if view.active.is_some() => view.active,

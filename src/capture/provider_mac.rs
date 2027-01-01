@@ -85,17 +85,10 @@ pub(super) fn preflight() -> Result<()> {
         ])
         .output()?;
     let version = String::from_utf8_lossy(&output.stdout);
-    let mut parts = version.trim().split('.');
-    if !output.status.success()
-        || parts.next() != Some("4")
-        || parts
-            .next()
-            .and_then(|s| s.parse::<u32>().ok())
-            .is_none_or(|minor| minor < 3)
-    {
+    if !output.status.success() || !supported_provider(version.trim()) {
         return Err(error::message(
             error::UNSUPPORTED,
-            "ProxyBridge 4.3 or newer in the 4.x series is required",
+            "Use ProxyBridge 4.1.3 or version 4.3 and later in the 4.x series",
         ));
     }
     Ok(())
@@ -214,5 +207,36 @@ impl Progress {
     }
     pub(super) fn cleared(&self) -> bool {
         self.cleared
+    }
+}
+
+pub(crate) fn supported_provider(version: &str) -> bool {
+    if version == "4.1.3" {
+        return true;
+    }
+    let mut parts = version.split('.');
+    parts.next() == Some("4")
+        && parts
+            .next()
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|v| v >= 3)
+        && parts.all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+}
+#[test]
+fn supported_releases_are_explicit() {
+    for version in ["4.1.3", "4.3", "4.3.0", "4.4.0", "4.10.0"] {
+        assert!(supported_provider(version));
+    }
+    for version in [
+        "",
+        "4.1.2",
+        "4.1.3-dev",
+        "4.2.0",
+        "4.3b",
+        "4.3.",
+        "4.3.rc",
+        "5.0.0",
+    ] {
+        assert!(!supported_provider(version));
     }
 }

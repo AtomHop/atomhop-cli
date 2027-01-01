@@ -49,9 +49,14 @@ request cannot borrow the system route or an unassigned server. TCP port 22
 is subject to this policy. The older per-app CLI profile retains its narrower
 scope and its own SSH exception.
 
-The provider profile asks for DNS and sendDomain. The engine can only match
-the destination metadata received. Encrypted DNS or an IP-only connection
-can remove the hostname. Unmatched public IPs are direct at the first three
+The provider profile asks for DNS and sendDomain. When a SOCKS request
+carries only a public IP on TCP port 443, the macOS provider listener
+can recover a visible server name from the initial TLS ClientHello.
+It acknowledges SOCKS before inspecting up to 16 KiB for at most 400 ms.
+A subsequent upstream failure closes the connection. It preserves all bytes,
+never terminates TLS and keeps the original IP on direct connections.
+A missing or hidden name can limit coverage. UDP and other ports do not
+use this fallback. Unmatched public IPs are direct at the first three
 system levels, except for selected Telegram ranges. Dedicated agents and Full
 require a proxy even for public IPs. A provider receipt confirms loading.
 A verified route confirms an independent HTTPS connection through a specific

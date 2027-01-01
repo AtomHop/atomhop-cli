@@ -40,3 +40,55 @@ The number of active routes and distinct paths can change the check count.
 - The guard checked the network baseline and three pre-existing processes.
   A real installer, live Apple approval or refusal, application ownership,
   system DNS forwarding and Cloudflare enrollment still require a clean Mac.
+
+## Live macOS follow-up for 0.1.0-alpha.8
+
+The live trial used an existing signed ProxyBridge 4.1.3 installation and
+an already approved extension. A temporary local watchdog was independent
+of the client. Each trial stopped its own provider session and restored
+the prior client. No device registration or installer ran.
+
+### Name recovery
+
+With one fixed upstream and its route generation unchanged, passing hostnames
+to SOCKS succeeded for all four public HTTPS requests. Local IP resolution
+succeeded for two. The missing two involved a timeout or a certificate
+validation error during the first transparent trial. Certificate validation
+remained enabled throughout.
+
+After recovering visible TLS server names, a fresh process without proxy
+environment variables reached all four endpoints through each of two
+ordinary routes. A separate control process caused no change to the CLI
+proxy byte counters. Each selected run increased both counters.
+
+| Target | Hysteria 2 | VLESS |
+| --- | --- | --- |
+| ChatGPT public robots file | 200 in 554 ms | 200 in 704 ms |
+| Cloudflare trace | 200 in 744 ms | 200 in 836 ms |
+| Google connectivity check | 204 in 563 ms | 204 in 674 ms |
+| OpenAI API without credentials | 401 in 615 ms | 401 in 858 ms |
+
+An expected 401 confirms a completed HTTPS exchange. It does not establish
+that a signed-in session or model request succeeded. These are individual
+connections and do not estimate steady-state latency.
+
+### Desktop routing engine
+
+A temporary harness exercised the desktop scheduler and actual provider
+without the graphical shell. WARP was off. The system policy was Balanced
+with VLESS exits. A dedicated test executable used Hysteria 2 exits.
+The harness used fresh connections and independent group counters.
+
+- Both routes were verified after 4.07 seconds. Two system probes succeeded
+  and left the agent counters unchanged. Four agent probes succeeded.
+- Clearing the dedicated pool blocked three new public requests. The system
+  request still returned 200. After repopulation, both agent probes again
+  completed with the expected responses.
+- The provider acknowledged cleanup. The original client reopened. The
+  default gateway, system proxy settings, DNS servers and search domains
+  matched the baseline. All four HTTPS checks recovered. The previous
+  client reported running before it could complete new requests.
+
+The process selectors here identified dedicated test binaries. Separate
+acceptance is needed for the actual owner processes of shared editors,
+fresh Apple prompts, WARP enrollment, and public UDP and IPv6 traffic.

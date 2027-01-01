@@ -14,6 +14,8 @@ typedef struct {
 // All input pointers are borrowed until return. Strings are NUL-terminated UTF-8.
 // Each reply owns its optional text. Release it once with ah_release.
 const char *ah_version(void);
+// Version compatibility only. Activation still verifies the signed app.
+bool ah_provider_supported(const char *version);
 void ah_release(AHReply reply);
 AHReply ah_profile(const char *directory);
 AHReply ah_import(const char *directory, const char *options, const uint8_t *data, size_t length);

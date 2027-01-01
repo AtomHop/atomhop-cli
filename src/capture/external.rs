@@ -19,6 +19,8 @@ use tokio::{
 mod profile;
 #[path = "provider_mac.rs"]
 mod provider;
+#[cfg(not(feature = "cli"))]
+pub(crate) use provider::supported_provider;
 #[path = "supervisor.rs"]
 mod supervisor;
 use profile::Plan;

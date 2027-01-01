@@ -96,7 +96,7 @@ pub struct Policy {
     telegram: Vec<IpNet>,
 }
 pub type Live = Arc<RwLock<Arc<Policy>>>;
-fn local(ip: IpAddr) -> bool {
+pub(crate) fn local(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(x) => {
             x.is_private()

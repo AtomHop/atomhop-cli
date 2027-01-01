@@ -51,6 +51,12 @@ pub extern "C" fn ah_version() -> *const c_char {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn ah_provider_supported(version: *const c_char) -> bool {
+    // SAFETY: the host holds the version string until this call returns.
+    unsafe { string(version) }.is_ok_and(crate::capture::supported_provider)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ah_release(reply: Reply) {
     if !reply.text.is_null() {
         // SAFETY: text is exactly the allocation returned by respond, consumed once.
