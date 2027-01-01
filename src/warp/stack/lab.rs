@@ -19,6 +19,20 @@ const BACKEND: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 const BACKEND: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const HY: u16 = 38174;
 
+#[cfg(target_os = "macos")]
+pub(super) fn fixture_endpoint(addr: SocketAddr) -> SocketAddr {
+    if ENDPOINT.get().is_some()
+        && std::env::var("LAB_DUAL_INGRESS").as_deref() == Ok("1")
+        && addr.ip() == Ipv4Addr::LOCALHOST
+        && (38170..=38171).contains(&addr.port())
+    {
+        // Virtual IP only. The simulated peer sends these streams to the
+        // two loopback listeners that label the tunnel side of each node.
+        return SocketAddr::from((VIRTUAL, addr.port() + 5));
+    }
+    addr
+}
+
 pub(crate) async fn start(state: &State) -> Result<()> {
     #[cfg(target_os = "macos")]
     ensure!(

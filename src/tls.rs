@@ -92,11 +92,18 @@ pub fn config(pin: Option<Pin>) -> ClientConfig {
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(pin))
             .with_no_client_auth(),
-        None => b
-            .with_root_certificates(RootCertStore::from_iter(
-                webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-            ))
-            .with_no_client_auth(),
+        None => {
+            // Only immutable public roots are shared. Session state,
+            // per-node pins and fresh probe handshakes remain independent.
+            static ROOTS: std::sync::OnceLock<Arc<RootCertStore>> = std::sync::OnceLock::new();
+            let roots = ROOTS.get_or_init(|| {
+                Arc::new(RootCertStore::from_iter(
+                    webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+                ))
+            });
+            b.with_root_certificates(roots.clone())
+                .with_no_client_auth()
+        }
     }
 }
 pub fn name(s: &str) -> Result<ServerName<'static>> {

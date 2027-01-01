@@ -245,6 +245,8 @@ impl Stack {
         self.commands.closed().await;
     }
     pub async fn tcp(&self, addr: SocketAddr) -> Result<DuplexStream> {
+        #[cfg(all(test, target_os = "macos"))]
+        let addr = lab::fixture_endpoint(addr);
         let (tx, rx) = oneshot::channel();
         self.commands
             .send(Open::Tcp(addr, tx))

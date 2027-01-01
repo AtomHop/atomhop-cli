@@ -34,6 +34,7 @@ blocked = set()
 latency = {}
 calls = {}
 seen = {}
+arrivals = {}
 tcp_arrivals = {}
 dns_arrivals = {}
 hops = set()
@@ -51,7 +52,8 @@ class Responder(http.server.BaseHTTPRequestHandler):
         calls[tag] = calls.get(tag, 0) + 1
         seen[tag, name] = seen.get((tag, name), 0) + 1
         if name in {"primary.test", "secondary.test"}:
-            time.sleep(latency.get(tag, 0))
+            arrivals[tag, name] = time.monotonic()
+            time.sleep(latency.get((tag, name), latency.get(tag, 0)))
             # A wins its first probe but its independent confirmation stalls.
             # B's reply arrives during the stall. It must keep its own deadline.
             if (os.getenv("LAB_MODE") == "parallel-start" and tag == "trojan"
@@ -681,6 +683,77 @@ def lifecycle():
     print("detached before stream drain, persisted choice, crash and fallback passed", flush=True)
 
 
+def reconnect_tunnel():
+    """Only the synthetic HTTP/2 tunnel has both TCP ends in the daemon."""
+    assert [n[1] for n in socket.if_nameindex()] == ["lo"]
+    assert set(ports) == {"trojan", "warp-trojan"}
+    assert os.getenv("LAB_MASQUE") and not os.getenv("LAB_H3")
+
+    def tunnel():
+        handles = set()
+        for fd in Path(f"/proc/{daemon.pid}/fd").iterdir():
+            try:
+                handles.add(os.readlink(fd))
+            except FileNotFoundError:
+                pass
+        ends = set()
+        for row in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+            data = row.split()
+            if data[3] == "01" and f"socket:[{data[9]}]" in handles:
+                ends.add((data[1], data[2]))
+        return {(a, b) for a, b in ends if a < b and (b, a) in ends}
+
+    wait_for(lambda v: v["warp"]["state"] == "tunnel_ready")
+    cli("use", "trojan", "--warp")
+    request("native", "warp-trojan")
+    receipt = Path(os.environ["ATOMHOP_STATE_DIR"]) / "warp-device.json"
+    device = receipt.read_bytes()
+    time.sleep(.3)
+    first = tunnel()
+    assert len(first) == 1
+    subprocess.run(["ip", "route", "del", "default", "dev", "lo"], check=True)
+    wait_for(lambda v: not v["online"] and not v["warp"]["in_use"], 5)
+    wait_for(lambda _: not tunnel(), 7)
+    subprocess.run(["ip", "route", "add", "default", "dev", "lo"], check=True)
+    view = wait_for(lambda v: v["warp"]["in_use"] and v["warp"]["state"] == "tunnel_ready", 10)
+    assert view["selection"] == "warp" and view["switch_reason"] == "network_changed"
+    request("native", "warp-trojan")
+    time.sleep(.3)
+    second = tunnel()
+    assert len(second) == 1 and first.isdisjoint(second)
+    assert receipt.read_bytes() == device
+    print("network change retired the previous MASQUE connection and reused the identity", flush=True)
+
+
+def long_recovery():
+    assert set(ports) == {"trojan", "anytls"}
+    assert not os.getenv("LAB_MASQUE")
+    cli("use", "anytls")
+    cli("use", "auto")
+    doc = json.loads(cfg.read_bytes())
+    slow = next(n for n in doc["proxies"] if n["name"] == "trojan")
+    doc["proxies"].extend(dict(slow, name=f"slow-{n}") for n in range(59))
+    cfg.write_text(json.dumps(doc))
+    latency["trojan"] = 2.2
+    cli("reload")
+    saved = state()
+    assert saved["node"] == "anytls" and saved["nodes"] == 61
+    key = ("anytls", "secondary.test")
+    start = seen.get(key, 0)
+    blocked.add("anytls")
+    wait_for(lambda _: seen.get(key, 0) >= start + 2, 41)
+    time.sleep(.15)
+    blocked.remove("anytls")
+    begin = time.monotonic()
+    # Ten cohorts with two 2 s deadlines would take at least 40 s.
+    view = wait_for(lambda v: v["route_generation"] > saved["route_generation"], 27)
+    delta = time.monotonic() - begin
+    assert view["node"] == "anytls" and view["switch_reason"] == "recovery"
+    assert 12 <= delta < 25
+    request("native", "anytls")
+    print("active route recovered during search across 60 slow peers", round(delta, 3), flush=True)
+
+
 def network():
     import copy
     assert set(ports) == {"trojan", "anytls"}
@@ -920,6 +993,10 @@ def run():
         lifecycle()
     elif os.environ.get("LAB_MODE") == "network":
         network()
+    elif os.environ.get("LAB_MODE") == "tunnel-reconnect":
+        reconnect_tunnel()
+    elif os.environ.get("LAB_MODE") == "long-recovery":
+        long_recovery()
     elif os.environ.get("LAB_MODE") == "transaction":
         transactional_reload()
     elif os.environ.get("LAB_MODE") == "pool-release":

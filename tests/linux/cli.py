@@ -102,6 +102,51 @@ def framing(relay):
     print("HTTP header boundary, proxy loop, SOCKS framing and cancelled handshakes passed")
 
 
+def pipelined(relay):
+    # The parser may read part of the payload together with the final
+    # header. The relay must transfer it exactly once, including on EOF.
+    payload = b"\0\xff\r\n\r\n" + bytes(range(256)) * 288
+    ok = b"HTTP/1.1 200 Connection Established\r\n\r\n"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(3)
+        listener.settimeout(3)
+        port = listener.getsockname()[1]
+        line = f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\nX: ".encode()
+        for n in (128, 2047, 2048, 2049, 8191, 16384, 0):
+            if n:
+                wire = line.ljust(n-4, b"q") + b"\r\n\r\n"
+                reply = ok
+            else:
+                wire = (b"\5\xff" + bytes([255])*254 + b"\0\5\1\0\1\x7f\0\0\1"
+                        + port.to_bytes(2, "big"))
+                reply = b"\5\0\5\0\0\1\x7f\0\0\1\0\0"
+            with socket.create_connection(relay, 4) as client:
+                if n in (2047, 8191):
+                    client.sendall(wire[:-1])
+                    client.settimeout(.025)
+                    try:
+                        data = client.recv(1)
+                    except socket.timeout:
+                        pass
+                    else:
+                        raise AssertionError(("incomplete header accepted", len(data)))
+                    client.settimeout(4)
+                    wire = wire[-1:]
+                client.sendall(wire + payload)
+                client.shutdown(socket.SHUT_WR)
+                back, _ = listener.accept()
+                with back:
+                    back.settimeout(4)
+                    assert exact(back, len(payload)) == payload
+                    assert back.recv(1) == b""
+                    back.sendall(payload[::-1])
+                assert exact(client, len(reply)) == reply
+                assert exact(client, len(payload)) == payload[::-1]
+                assert client.recv(1) == b""
+    print("pipelining, partial delimiters, binary payload and half-close passed")
+
+
 def control_frames(path, version):
     def channel():
         stream = socket.socket(socket.AF_UNIX)
@@ -292,6 +337,7 @@ def test(folder, source, isolated, unused_port):
         assert active["service"] == "running" and active["connections"]["udp"] == 2
         assert active["connections"]["explicit"] == 4
         assert active["connections"]["transparent"] == 0
+        pipelined(relay)
         assert call("stop").strip() == b"stopped"
         assert proc.wait(timeout=8) == 0
         assert not (home / "state/control.sock").exists()

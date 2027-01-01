@@ -6,7 +6,9 @@ A native, TUN-free network layer for AI agents.
 
 AtomHop routes network connections from a local HTTP CONNECT or SOCKS5 client. On Linux, it can also route TCP and UDP from selected UIDs or cgroups, including applications that ignore proxy environment variables. The CLI runs in the foreground. The same executable controls the running instance.
 
-**v0.1.0-alpha.2 development preview for Linux x86-64 and macOS arm64.** The protocol stack, selection logic, Linux socket hooks and WARP client run in Rust. The standalone Mac archive supports explicit loopback clients. An optional [macOS capture package](docs/macos.md) builds a Swift host into the Rust executable and includes a separate Apple Network Extension. Live activation and capture still need a signed test on a clean Mac. No signed installer or Windows release is available.
+**v0.1.0-alpha.3 development preview for Linux x86-64 and macOS arm64.** The protocol stack, selection logic, Linux socket hooks and WARP client run in Rust. The standalone Mac archive supports explicit loopback clients. An optional [macOS capture package](docs/macos.md) builds a Swift host into the Rust executable and includes a separate Apple Network Extension. Live activation and capture still need a signed test on a clean Mac. No signed installer or Windows release is available.
+
+This preview buffers CONNECT headers, compares routes against matching HTTPS targets and cancels stale selection requests. See the [routing and performance results in Chinese](docs/performance.zh-CN.md) for the measurements and their limits.
 
 ## Start on Linux or macOS
 

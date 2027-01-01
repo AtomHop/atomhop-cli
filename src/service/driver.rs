@@ -1,21 +1,28 @@
 //! A single writer owns the route policy. Measurements only return samples.
 //! A selection is published after a separate, fresh request through the mixed
 //! listener verifies the exact path. Ordinary clients keep the old snapshot.
+use super::measure::{Probes, Scores};
 use super::{
     App, Arc, Config, Context, Duration, Gateway, Mode, Path, Relaxed, Result, View, WarpMode,
     bail,
     control::{Command, Task},
     ensure, epoch, mpsc,
 };
-use crate::{error, target::route_source as network};
+use crate::{
+    error,
+    target::{Sources, route_source as network},
+};
 use crate::{
     inbound, probe,
     selection::{CHECK, FANOUT, Policy, SWEEP, Sample, TIMEOUT},
     warp::enroll,
 };
-use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, net::IpAddr};
+use std::{
+    collections::{HashMap, HashSet},
+    time::SystemTime,
+};
+use tokio::sync::{Semaphore, oneshot};
 use tokio::time::{Instant, timeout};
 
 #[derive(Serialize, Deserialize)]
@@ -24,60 +31,33 @@ struct Saved {
     warp: bool,
 }
 
-async fn measure(g: &Gateway, p: Path) -> Option<Sample> {
-    for site in 0..probe::HOSTS.len() {
-        let target = crate::target::Target::new(probe::HOSTS[site], 443).ok()?;
-        match g.cfg.decide(&target) {
-            super::Decision::Group => {}
-            super::Decision::Fixed(i) if i == p.index => {}
-            _ => continue,
-        }
-        let start = Instant::now();
-        let result = timeout(TIMEOUT, probe::via(g, p, site, false)).await;
-        let elapsed = start.elapsed();
-        if probe::diagnostic_enabled() {
-            let status = match &result {
-                _ if elapsed >= TIMEOUT => "timeout",
-                Ok(Ok(())) => "204",
-                Err(_) => "timeout",
-                Ok(Err(e)) => match e.to_string().as_str() {
-                    "target TLS" => "target_tls",
-                    "target expected HTTP 204" => "status_not_204",
-                    "node TCP unavailable" => "tcp_unavailable",
-                    "REALITY peer or handshake rejected" => "node_tls",
-                    _ => "other_failure",
-                },
-            };
-            eprintln!(
-                "probe stage=https index={} ingress={} site={} result={} elapsed_ms={}",
-                g.cfg.nodes[p.index].index,
-                p.ingress(),
-                site,
-                status,
-                elapsed.as_millis()
-            );
-        }
-        if matches!(result, Ok(Ok(())))
-            && let Some(score) = Sample::measured(site, elapsed)
-        {
-            return Some(score);
-        }
-    }
-    None
+fn ranked_key(p: Path, s: Sample) -> (usize, u32, bool, usize) {
+    (s.site, s.ns, p.warp, p.index)
 }
 
-type Scores = Vec<(Path, Option<Sample>)>;
-async fn score(g: &Gateway, paths: Vec<Path>, limit: usize) -> Scores {
-    stream::iter(paths)
-        .map(|p| async move { (p, measure(g, p).await) })
-        .buffer_unordered(limit)
-        .collect()
-        .await
+// On systems where the monotonic clock pauses during sleep a long-lived
+// probe can otherwise vote after a resume. A large wall-clock correction
+// is handled conservatively in exactly the same way.
+fn clock_changed(elapsed: Duration, wall: Option<Duration>) -> bool {
+    wall.is_none_or(|w| elapsed.abs_diff(w) >= Duration::from_secs(CHECK))
 }
+
+// Independent timers drift a little on every wake. Delay the earlier job
+// instead of probing twice or counting a check before its full interval.
+fn deadlines(check: Instant, ranking: Instant) -> (Instant, Instant) {
+    let later = check.max(ranking);
+    if later - check.min(ranking) <= Duration::from_secs(1) {
+        (later, later)
+    } else {
+        (check, ranking)
+    }
+}
+
 struct Round {
     handle: tokio::task::JoinHandle<Scores>,
-    active: Option<Sample>,
-    started: u64,
+    result: Option<Result<Scores, tokio::task::JoinError>>,
+    probes: Arc<Probes>,
+    started: Duration,
     serial: u64,
     ticket: u64,
 }
@@ -89,9 +69,13 @@ impl Drop for Round {
 struct Engine {
     app: Arc<App>,
     policy: Policy,
+    failure_activity: Option<u64>,
     origin: Instant,
     warp_pool: HashSet<usize>,
-    source: Option<IpAddr>,
+    last_scores: HashMap<Path, Sample>,
+    slots: Arc<Semaphore>,
+    source: Option<Sources>,
+    clock: (Instant, SystemTime),
     ticket: u64,
     next_check: Instant,
     next_sweep: Instant,
@@ -99,12 +83,23 @@ struct Engine {
     round: Option<Round>,
 }
 impl Engine {
-    fn seconds(&self) -> u64 {
-        self.origin.elapsed().as_secs()
+    fn probes(&self, v: &View) -> Arc<Probes> {
+        Probes::new(v.gateway.clone(), v.active, self.slots.clone())
+    }
+    fn due(&self) -> (Instant, Instant) {
+        if self.round.is_none() {
+            deadlines(self.next_check, self.next_sweep)
+        } else {
+            (self.next_check, self.next_sweep)
+        }
+    }
+    fn clock_changed(&self) -> bool {
+        clock_changed(self.clock.0.elapsed(), self.clock.1.elapsed().ok())
     }
     fn valid(&self) -> bool {
         self.source.is_some()
             && self.ticket == self.app.epoch.load(Relaxed)
+            && !self.clock_changed()
             && self.source == network()
     }
     fn candidates(&self, v: &View, via: bool) -> Vec<Path> {
@@ -131,6 +126,9 @@ impl Engine {
         if !self.valid() || !v.mode.allows(p) {
             return false;
         }
+        let Ok(_slot) = self.slots.clone().acquire_owned().await else {
+            return false;
+        };
         let t = Instant::now();
         let result = timeout(
             TIMEOUT,
@@ -148,7 +146,7 @@ impl Engine {
             }
             return false;
         }
-        let now = self.seconds();
+        let now = self.origin.elapsed();
         let mut next = v.clone();
         next.active = Some(p);
         next.serial += 1;
@@ -157,7 +155,6 @@ impl Engine {
         next.reason = reason;
         next.healthy = next.healthy.max(1);
         if p.warp {
-            self.warp_pool.insert(p.index);
             next.warp_candidates = next.warp_candidates.max(1);
         }
         let saved = Saved {
@@ -173,6 +170,9 @@ impl Engine {
             next.captured = live.captured;
             *live = next;
         }
+        if p.warp {
+            self.warp_pool.insert(p.index);
+        }
         if self.app.state.save("last-path.json", &saved).is_err() {
             eprintln!("could not persist last verified path");
         }
@@ -185,10 +185,12 @@ impl Engine {
         );
         self.round = None;
         self.policy.committed(now);
-        self.next_check = Instant::now() + Duration::from_secs(CHECK);
-        if v.active.is_none() {
-            self.next_sweep = Instant::now() + Duration::from_secs(1);
+        self.failure_activity = None;
+        let now = Instant::now();
+        if v.active.is_none() || matches!(reason, "reload" | "manual") {
+            self.next_sweep = now + Duration::from_secs(1);
         }
+        self.next_check = self.next_sweep.min(now + Duration::from_secs(CHECK));
         true
     }
     async fn try_batch(
@@ -201,52 +203,81 @@ impl Engine {
         if paths.is_empty() {
             return false;
         }
-        if fast {
-            // A slow confirmation must not suspend the independent clocks of
-            // the other probes. Keep its slot free until it finishes. Dropping
-            // the set cancels any outstanding work on commit or invalidation.
+        let probes = self.probes(v);
+        // A completed primary does not need to wait for a silent peer's
+        // two deadlines. Preserve primary preference for a recovery cohort.
+        // Other probes keep running while the listener verifies a candidate.
+        let width = if fast { paths.len() } else { FANOUT };
+        for cohort in paths.chunks(width) {
+            // A large subscription can take minutes to exhaust. An already
+            // recovered active path must not wait behind every dead peer.
+            if !fast && self.retry_active(v).await {
+                return true;
+            }
+            let mut incoming = cohort.iter().copied();
             let mut jobs = tokio::task::JoinSet::new();
-            let mut pending = paths.into_iter();
+            let mut ready = Vec::new();
             loop {
-                for p in pending.by_ref().take(FANOUT - jobs.len()) {
-                    let gateway = v.gateway.clone();
-                    jobs.spawn(async move { (p, measure(&gateway, p).await) });
-                }
-                let Some(result) = jobs.join_next().await else {
-                    break;
-                };
                 if !self.valid() {
                     return false;
                 }
-                if let Ok((p, Some(s))) = result
-                    && self.commit(v, p, s, reason).await
-                {
-                    return true;
-                }
-            }
-        } else {
-            for batch in paths.chunks(FANOUT) {
-                let mut results = score(&v.gateway, batch.to_vec(), FANOUT).await;
-                results.sort_by_key(|(p, m)| (m.map_or(u32::MAX, |s| s.ns), p.warp, p.index));
-                for (p, m) in results {
-                    if !self.valid() {
-                        return false;
+                if ready.is_empty() {
+                    for p in incoming.by_ref().take(FANOUT - jobs.len()) {
+                        let probes = probes.clone();
+                        jobs.spawn(async move { (p, probes.measure(p).await) });
                     }
-                    if let Some(s) = m {
-                        if p.warp {
-                            self.warp_pool.insert(p.index);
-                        }
+                }
+                if !ready.is_empty() {
+                    ready.sort_unstable_by_key(|&(p, s)| ranked_key(p, s));
+                    let (p, s) = ready[0];
+                    if fast || s.site == 0 || jobs.is_empty() {
+                        ready.swap_remove(0);
                         if self.commit(v, p, s, reason).await {
                             return true;
                         }
+                        continue;
                     }
+                }
+                let Some(mut outcome) = jobs.join_next().await else {
+                    break;
+                };
+                loop {
+                    if let Ok((p, Some(s))) = outcome {
+                        ready.push((p, s));
+                    }
+                    let Some(more) = jobs.try_join_next() else {
+                        break;
+                    };
+                    outcome = more;
                 }
             }
         }
         false
     }
+
+    async fn retry_active(&mut self, v: &View) -> bool {
+        let Some(active) = v.active else { return false };
+        let now = Instant::now();
+        if now < self.next_check || !self.valid() {
+            return false;
+        }
+        self.next_check = now + Duration::from_secs(CHECK);
+        if let Some(sample) = self.probes(v).measure(active).await {
+            return self.commit(v, active, sample, "recovery").await;
+        }
+        false
+    }
+
     async fn choose(&mut self, v: &View, prefer: Option<Path>, reason: &'static str) -> bool {
-        if let Some(p) = prefer.filter(|p| v.mode.allows(*p))
+        let prefer = prefer.filter(|p| {
+            v.mode.allows(*p)
+                && if p.warp {
+                    v.gateway.cfg.warp != WarpMode::Off
+                } else {
+                    v.gateway.cfg.warp != WarpMode::Required
+                }
+        });
+        if let Some(p) = prefer
             && self.try_batch(v, vec![p], reason, true).await
         {
             return true;
@@ -255,7 +286,7 @@ impl Engine {
             if via && !v.gateway.warp.ready().await {
                 continue;
             }
-            let paths = self
+            let paths: Vec<_> = self
                 .candidates(v, via)
                 .into_iter()
                 .filter(|p| Some(*p) != prefer)
@@ -269,38 +300,98 @@ impl Engine {
         }
         false
     }
-    async fn failover(&mut self, v: &View, active: Path) {
-        let mut batch: Vec<_> = self
-            .candidates(v, false)
-            .into_iter()
-            .filter(|&p| p != active)
-            .collect();
-        let mut remaining = self.candidates(v, true);
-        remaining.retain(|&p| p != active);
-        if !active.warp && remaining.contains(&Path::warp(active.index)) {
-            batch.insert(0, Path::warp(active.index));
-            remaining.retain(|p| p.index != active.index);
+
+    async fn failover(&mut self, v: &View, active: Path, since: u64) {
+        let mate = Path {
+            index: active.index,
+            warp: !active.warp,
+        };
+        if v.gateway.cfg.warp != WarpMode::Off {
             self.warp_pool.insert(active.index);
         }
+        let mut batch = self.candidates(v, false);
+        let mut remaining = vec![];
+        if v.gateway.warp.ready().await {
+            let (known, extra): (Vec<_>, Vec<_>) = self
+                .candidates(v, true)
+                .into_iter()
+                .partition(|p| self.warp_pool.contains(&p.index));
+            batch.extend(known);
+            remaining = extra;
+        }
+        batch.retain(|p| *p != active);
+        let prior = &self.last_scores;
+        batch.sort_by_key(|p| {
+            let last = prior.get(p).map(|s| ranked_key(*p, *s));
+            (*p != mate, last.is_none(), last, p.warp, p.index)
+        });
         if self.try_batch(v, batch, "failure", false).await {
             return;
         }
-        if self.try_batch(v, remaining, "failure", false).await {
+        // A previously unused WARP route becomes eligible for future
+        // comparisons as soon as we actually try its batch.
+        for chunk in remaining.chunks(FANOUT) {
+            self.warp_pool.extend(chunk.iter().map(|p| p.index));
+            if self.try_batch(v, chunk.to_vec(), "failure", false).await {
+                return;
+            }
+            if !self.valid() {
+                return;
+            }
+        }
+        if !self.valid() || self.app.recent(v.serial, since) {
             return;
         }
-        if !self.valid() || self.app.recent(v.serial) {
+        // If a large search took a health interval, recheck the active
+        // route before publishing REJECT. A transient fault may have cleared.
+        if self.retry_active(v).await {
+            return;
+        }
+        if !self.valid() || self.app.recent(v.serial, since) {
             return;
         }
         let mut live = self.app.view.write().unwrap();
+        if live.serial != v.serial || self.ticket != self.app.epoch.load(Relaxed) {
+            return;
+        }
         live.active = None;
         live.serial += 1;
         live.reason = "all_failed";
         live.verified_at = None;
+        live.last_probe = None;
         live.healthy = 0;
         live.warp_candidates = 0;
         self.next_check = Instant::now() + Duration::from_secs(CHECK);
         self.policy = Policy::default();
+        self.failure_activity = None;
+        self.last_scores.clear();
     }
+    async fn wake(&mut self) {
+        // Sleep until actual work or the next route check. The join handle
+        // wakes us as soon as a ranking pass completes.
+        let mut deadline = Instant::now() + Duration::from_secs(1);
+        if self.source.is_some() {
+            let (check, ranking) = self.due();
+            if self.round.is_none() && self.app.current().active.is_some() {
+                deadline = deadline.min(check.min(ranking));
+            } else {
+                deadline = deadline.min(self.next_check);
+            }
+        }
+        let wait = tokio::time::sleep_until(deadline.min(self.next_cleanup));
+        if let Some(job) = &mut self.round {
+            if job.result.is_some() {
+                return;
+            }
+            tokio::select! {
+                result=&mut job.handle=>job.result=Some(result),
+                _=wait=>{}
+            }
+        } else {
+            wait.await
+        }
+    }
+
     async fn tick(&mut self) {
         let source = network();
         let t = Instant::now();
@@ -308,11 +399,15 @@ impl Engine {
             self.app.current().gateway.release_idle();
             self.next_cleanup = t + Duration::from_secs(CHECK);
         }
-        if self.source != source {
+        let reset = self.source != source || self.clock_changed();
+        self.clock = (t, SystemTime::now());
+        if reset {
             self.round = None;
             self.source = source;
             self.policy = Policy::default();
+            self.failure_activity = None;
             self.warp_pool.clear();
+            self.last_scores.clear();
             self.next_check = Instant::now();
             self.next_sweep = self.next_check;
             let mut live = self.app.view.write().unwrap();
@@ -328,6 +423,15 @@ impl Engine {
             } else {
                 "offline"
             };
+            if live.gateway.cfg.warp != WarpMode::Off {
+                live.gateway.warp.reset_network();
+                if matches!(
+                    live.warp_status,
+                    "tunnel_ready" | "tunnel_retry" | "data_retry"
+                ) {
+                    live.warp_status = "identity_ready";
+                }
+            }
             live.gateway = Arc::new(Gateway::new(
                 live.gateway.cfg.clone(),
                 live.gateway.warp.clone(),
@@ -337,7 +441,6 @@ impl Engine {
             return;
         }
         let v = self.app.current();
-        let now = self.seconds();
         let Some(active) = v.active else {
             if Instant::now() < self.next_check {
                 return;
@@ -373,74 +476,92 @@ impl Engine {
             }
             return;
         };
-        if self
-            .round
-            .as_ref()
-            .is_some_and(|job| job.handle.is_finished())
-        {
-            self.finish_round(active).await;
-            return;
-        }
         let start = Instant::now();
-        let sweep = start >= self.next_sweep && self.round.is_none();
-        let check = start >= self.next_check;
-        if !sweep && !check {
-            return;
-        }
-        if sweep {
-            self.next_sweep = start + Duration::from_secs(SWEEP);
-            let mut paths = self.candidates(&v, false);
-            paths.extend(
-                self.candidates(&v, true)
-                    .into_iter()
-                    .filter(|p| self.warp_pool.contains(&p.index)),
-            );
-            paths.retain(|p| *p != active);
-            // Reserve one slot for the health timer even if the remaining
-            // nodes take several minutes to complete. A round is immutable.
-            let gateway = v.gateway.clone();
-            let handle = tokio::spawn(async move { score(&gateway, paths, FANOUT - 1).await });
-            self.round = Some(Round {
-                handle,
-                active: None,
-                started: now,
-                serial: v.serial,
-                ticket: self.ticket,
-            });
-        }
-        let sample = measure(&v.gateway, active).await;
-        if !self.valid() {
-            self.round = None;
-            return;
-        }
-        self.app.view.write().unwrap().last_probe = sample.map(|x| x.ms);
-        if sweep {
-            self.round.as_mut().unwrap().active = sample;
-        }
-        if check {
-            self.next_check = start + Duration::from_secs(CHECK);
-            if self
-                .policy
-                .failed(now, sample.is_some(), false, self.app.recent(v.serial))
-            {
+        let now = start.duration_since(self.origin);
+        let (health, ranking) = self.due();
+        let sweep = start >= ranking && self.round.is_none();
+        let check = start >= health;
+        if sweep || check {
+            let sample = if sweep {
+                self.next_sweep = start + Duration::from_secs(SWEEP);
+                let mut paths = self.candidates(&v, false);
+                if v.gateway.warp.ready().await {
+                    paths.extend(
+                        self.candidates(&v, true)
+                            .into_iter()
+                            .filter(|p| self.warp_pool.contains(&p.index)),
+                    );
+                }
+                paths.retain(|p| *p != active);
+                // A high-index ordinary mate must not sit behind dozens
+                // of slow nodes when the active route is WARP.
+                if let Some(pos) = paths.iter().position(|p| p.index == active.index) {
+                    paths[..=pos].rotate_right(1);
+                }
+                let probes = self.probes(&v);
+                let worker = probes.clone();
+                let (tx, rx) = oneshot::channel();
+                let handle = tokio::spawn(async move { worker.collect(active, paths, tx).await });
+                self.round = Some(Round {
+                    handle,
+                    probes,
+                    started: now,
+                    serial: v.serial,
+                    ticket: self.ticket,
+                    result: None,
+                });
+                let Ok(active_score) = rx.await else {
+                    self.round = None;
+                    return;
+                };
+                active_score
+            } else {
+                let probes = self
+                    .round
+                    .as_ref()
+                    .map(|r| r.probes.clone())
+                    .unwrap_or_else(|| self.probes(&v));
+                probes.measure(active).await
+            };
+            if !self.valid() {
                 self.round = None;
-                self.failover(&v, active).await;
                 return;
             }
+            self.app.view.write().unwrap().last_probe = sample.map(|s| s.ms);
+            if check {
+                self.next_check = start + Duration::from_secs(CHECK);
+                let confirmed = self.policy.failed(now, sample.is_some());
+                if sample.is_some() {
+                    self.failure_activity = None;
+                } else {
+                    // Evidence must advance between the two failed checks.
+                    // A response before the outage cannot grant another
+                    // whole health interval to a dead path.
+                    let events = self.app.business_events();
+                    let since = self.failure_activity.replace(events).unwrap_or(events);
+                    if confirmed && !self.app.recent(v.serial, since) {
+                        self.round = None;
+                        self.failover(&v, active, since).await;
+                        return;
+                    }
+                }
+                if sample.is_none() && !sweep {
+                    // A late result collected before this failure cannot
+                    // restore a broken run of speed votes.
+                    self.round = None;
+                }
+            }
         }
-        if self
-            .round
-            .as_ref()
-            .is_some_and(|job| job.handle.is_finished())
-        {
+        if self.round.as_ref().is_some_and(|job| job.result.is_some()) {
             self.finish_round(active).await;
         }
     }
+
     async fn finish_round(&mut self, active: Path) {
         let Some(mut job) = self.round.take() else {
             return;
         };
-        let Ok(mut scores) = (&mut job.handle).await else {
+        let Some(Ok(scores)) = job.result.take() else {
             return;
         };
         if !self.valid() || job.ticket != self.ticket {
@@ -450,31 +571,35 @@ impl Engine {
         if job.serial != v.serial || v.active != Some(active) {
             return;
         }
-        scores.push((active, job.active));
-        v.healthy = scores
-            .iter()
-            .filter(|(_, m)| m.is_some())
-            .map(|(p, _)| p.index)
+        self.last_scores.clear();
+        self.last_scores
+            .extend(scores.readings.iter().filter_map(|&(p, s)| Some((p, s?))));
+        v.healthy = self
+            .last_scores
+            .keys()
+            .map(|p| p.index)
             .collect::<HashSet<_>>()
             .len();
-        v.warp_candidates = scores.iter().filter(|(p, m)| p.warp && m.is_some()).count();
+        v.warp_candidates = self.last_scores.keys().filter(|p| p.warp).count();
         {
-            let mut current = self.app.view.write().unwrap();
-            current.healthy = v.healthy;
-            current.warp_candidates = v.warp_candidates;
+            let mut live = self.app.view.write().unwrap();
+            live.healthy = v.healthy;
+            live.warp_candidates = v.warp_candidates;
         }
-        if let Some(next) = self.policy.sweep(job.started, active, &scores) {
-            let Some(m) = scores.iter().find(|(p, _)| *p == next).and_then(|s| s.1) else {
-                return;
-            };
+        if let Some((next, measurement)) = self.policy.vote(job.started, active, scores.pairs) {
             let reason = if active.warp && !next.warp && next.index == active.index {
                 "return"
             } else {
                 "faster"
             };
-            self.commit(&v, next, m, reason).await;
+            // The old snapshot remains selected throughout validation. If
+            // confirmation fails, recheck it without waiting for the timer.
+            if !self.commit(&v, next, measurement, reason).await && self.valid() {
+                self.next_check = Instant::now();
+            }
         }
     }
+
     async fn change(&mut self, command: Command) -> Result<()> {
         if self.round.take().is_some() {
             self.next_sweep = Instant::now() + Duration::from_secs(1);
@@ -501,6 +626,8 @@ impl Engine {
                         Mode::Node(i)
                     }
                 };
+                next.healthy = 0;
+                next.warp_candidates = 0;
                 "manual"
             }
             Command::Reload => {
@@ -557,6 +684,10 @@ impl Engine {
         if reason == "reload" {
             next.gateway.cfg.report_skipped();
             self.warp_pool.clear();
+            self.last_scores.clear();
+            if let Some(p) = self.app.current().active.filter(|p| p.warp) {
+                self.warp_pool.insert(p.index);
+            }
             self.next_sweep = Instant::now() + Duration::from_secs(1);
         }
         Ok(())
@@ -573,8 +704,9 @@ async fn background_warp(app: Arc<App>, consent: bool) {
         }
         current.gateway.warp.clone()
     };
+    let mut changes = warp.watch_network();
     let mut delay = 15;
-    loop {
+    'manager: loop {
         if !warp.ready().await {
             // A first POST cannot succeed without a route. Do not write a
             // registration intent that would need manual reconciliation.
@@ -633,14 +765,23 @@ async fn background_warp(app: Arc<App>, consent: bool) {
                 }
             }
         }
+        changes.borrow_and_update();
         app.view.write().unwrap().warp_status = "identity_ready";
+        if network().is_none() {
+            tokio::select! { _=changes.changed()=>{}, _=tokio::time::sleep(Duration::from_secs(2))=>{} }
+            continue;
+        }
         let retry = match warp.tunnel().await {
             Ok(s) => {
                 app.view.write().unwrap().warp_status = "tunnel_ready";
                 delay = 15;
                 let mut misses = 0;
                 while s.alive() {
-                    tokio::select! {_ = tokio::time::sleep(Duration::from_secs(30))=>{},_ = s.closed()=>break}
+                    tokio::select! {
+                        _ = changes.changed() => continue 'manager,
+                        _ = tokio::time::sleep(Duration::from_secs(30))=>{},
+                        _ = s.closed()=>break
+                    }
                     if s.check().await {
                         misses = 0;
                     } else {
@@ -656,9 +797,15 @@ async fn background_warp(app: Arc<App>, consent: bool) {
             Err(e) if e.to_string().contains("data path") => "data_retry",
             Err(_) => "tunnel_retry",
         };
+        if changes.has_changed().unwrap_or(false) {
+            delay = 15;
+            continue;
+        }
         app.view.write().unwrap().warp_status = retry;
-        tokio::time::sleep(Duration::from_secs(delay)).await;
-        delay = (delay * 2).min(300);
+        tokio::select! {
+            _ = changes.changed() => delay = 15,
+            _ = tokio::time::sleep(Duration::from_secs(delay)) => delay = (delay * 2).min(300),
+        }
     }
 }
 
@@ -669,34 +816,70 @@ pub async fn run(app: Arc<App>, mut tasks: mpsc::Receiver<Task>, consent: bool) 
     let mut engine = Engine {
         app: app.clone(),
         policy: Policy::default(),
+        failure_activity: None,
         origin: Instant::now(),
+        clock: (Instant::now(), SystemTime::now()),
         ticket: 1,
         source,
         round: None,
         warp_pool: HashSet::new(),
+        last_scores: HashMap::new(),
+        slots: Arc::new(Semaphore::new(FANOUT)),
         next_check: Instant::now(),
         next_sweep: Instant::now(),
         next_cleanup: Instant::now() + Duration::from_secs(CHECK),
     };
-    let mut timer = tokio::time::interval(Duration::from_millis(250));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let task = tokio::select! {
             biased;
             task=tasks.recv()=>task,
-            _=timer.tick()=>{
+            _=engine.wake()=>{
                 engine.ticket=app.epoch.load(Relaxed);
                 tokio::select!{biased; task=tasks.recv()=>task,_=engine.tick()=>continue}
             }
         };
-        let Some(task) = task else { break };
-        engine.ticket = task.epoch;
-        let _ = task.reply.send(
-            engine
-                .change(task.command)
-                .await
-                .map_err(error::or(error::INVALID)),
-        );
+        let Some(mut task) = task else { break };
+        loop {
+            engine.ticket = task.epoch;
+            tokio::select! {
+                biased;
+                incoming = tasks.recv() => {
+                    // Drop the older validation and its probes immediately.
+                    // Publication still checks the epoch under the view lock.
+                    let _ = task.reply.send(Err(error::message(
+                        error::UNAVAILABLE, "selection superseded by newer command")));
+                    let Some(next) = incoming else { break };
+                    task = next;
+                }
+                result = engine.change(task.command) => {
+                    let _ = task.reply.send(result.map_err(error::or(error::INVALID)));
+                    break;
+                }
+            }
+        }
     }
     warp.abort()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn near_deadlines_coalesce_without_early_checks() {
+        let now = Instant::now();
+        let near = now + Duration::from_millis(130);
+        assert_eq!(deadlines(now, near), (near, near));
+        assert_eq!(deadlines(near, now), (near, near));
+        let later = now + Duration::from_secs(8);
+        assert_eq!(deadlines(now, later), (now, later));
+        assert_eq!(deadlines(later, now), (later, now));
+    }
+    #[test]
+    fn suspension_or_clock_correction_expires_measurements() {
+        let one = Duration::from_secs(1);
+        assert!(!clock_changed(one, Some(one)));
+        assert!(clock_changed(one, Some(Duration::from_secs(16))));
+        assert!(clock_changed(one, None));
+        assert!(!clock_changed(one * 33, Some(one * 33)));
+    }
 }

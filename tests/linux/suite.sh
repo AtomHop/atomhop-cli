@@ -39,7 +39,9 @@ case "$4" in
     lab LAB_SUBSET=trojan,anytls LAB_MODE=parallel-start
     lab LAB_SUBSET=trojan,anytls LAB_MODE=lifecycle
     lab LAB_SUBSET=trojan,anytls LAB_MODE=network
+    lab LAB_SUBSET=trojan LAB_MODE=tunnel-reconnect LAB_MASQUE=1
     if [[ $4 == full ]];then
+      lab LAB_SUBSET=trojan,anytls LAB_MODE=long-recovery
       lab LAB_REALITY=1 LAB_MODE=renew LAB_MASQUE=1 LAB_H3=1
       lab LAB_SUBSET=trojan,anytls LAB_MODE=idle LAB_MASQUE=1 LAB_H3=1
       lab LAB_SUBSET=trojan,anytls LAB_MODE=fault

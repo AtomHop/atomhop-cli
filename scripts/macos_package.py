@@ -19,7 +19,7 @@ NETWORK = "com.apple.developer.networking.networkextension"
 ACTIVATION = "com.apple.developer.system-extension.install"
 FEATURE = "app-proxy-provider-systemextension"
 BUNDLE = "0.1.0"
-BUILD = "2"
+BUILD = "3"
 
 
 def require(ok, message):

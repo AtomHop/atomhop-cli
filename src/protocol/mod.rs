@@ -22,7 +22,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::Mutex,
+    sync::{Mutex, watch},
 };
 
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -105,7 +105,8 @@ impl Path {
 pub struct Warp {
     pub transport: crate::warp::Transport,
     device: tokio::sync::RwLock<Option<Arc<Device>>>,
-    stack: Mutex<Option<Arc<Stack>>>,
+    stack: Mutex<Option<(u64, Arc<Stack>)>>,
+    revision: watch::Sender<u64>,
 }
 impl Warp {
     pub fn new(device: Option<Device>) -> Self {
@@ -113,6 +114,7 @@ impl Warp {
             transport: Default::default(),
             device: tokio::sync::RwLock::new(device.map(Arc::new)),
             stack: Mutex::new(None),
+            revision: watch::Sender::new(0),
         }
     }
     pub async fn ready(&self) -> bool {
@@ -121,9 +123,20 @@ impl Warp {
     pub async fn set(&self, device: Device) {
         *self.device.write().await = Some(Arc::new(device));
     }
+    pub fn watch_network(&self) -> watch::Receiver<u64> {
+        self.revision.subscribe()
+    }
+    pub fn reset_network(&self) {
+        // Reuse the device identity but never open a new stream on a tunnel
+        // established on a previous network. Borrowed streams own their Arc.
+        self.revision.send_modify(|n| *n = n.wrapping_add(1));
+        if let Ok(mut stack) = self.stack.try_lock() {
+            *stack = None;
+        }
+    }
     pub async fn diagnose(&self) {
         let active = self.stack.lock().await.clone();
-        if let Some(session) = active {
+        if let Some((_, session)) = active {
             let usable = session.check().await;
             eprintln!(
                 "probe stage=masque_recheck alive={} ready={usable}",
@@ -134,13 +147,20 @@ impl Warp {
     }
     pub async fn discard(&self, expected: &Arc<Stack>) {
         let mut current = self.stack.lock().await;
-        if current.as_ref().is_some_and(|s| Arc::ptr_eq(s, expected)) {
+        if current
+            .as_ref()
+            .is_some_and(|(_, s)| Arc::ptr_eq(s, expected))
+        {
             *current = None;
         }
     }
     pub async fn tunnel(&self) -> Result<Arc<Stack>> {
+        let mut changes = self.watch_network();
+        let revision = *changes.borrow();
         let mut stack = self.stack.lock().await;
-        if let Some(s) = &*stack
+        ensure!(*changes.borrow() == revision, "network changed");
+        if let Some((version, s)) = &*stack
+            && revision == *version
             && s.alive()
         {
             return Ok(s.clone());
@@ -151,8 +171,13 @@ impl Warp {
             .await
             .clone()
             .context("WARP identity unavailable")?;
-        let s = Arc::new(Stack::connect(&device, self.transport).await?);
-        *stack = Some(s.clone());
+        let s = tokio::select! {
+            biased;
+            _ = changes.changed() => bail!("network changed"),
+            ready = Stack::connect(&device, self.transport) => Arc::new(ready?),
+        };
+        ensure!(*changes.borrow() == revision, "network changed");
+        *stack = Some((revision, s.clone()));
         Ok(s)
     }
 }

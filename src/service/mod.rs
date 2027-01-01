@@ -1,5 +1,6 @@
 mod control;
 mod driver;
+mod measure;
 use crate::error;
 use crate::{
     config::{Config, Decision, WarpMode},
@@ -88,6 +89,7 @@ struct Counts {
     direct: AtomicU64,
     reject: AtomicU64,
     observed: AtomicU64,
+    business_events: AtomicU64,
     last_business: AtomicU64,
     transparent_verified: AtomicU64,
 }
@@ -138,15 +140,10 @@ impl App {
         let view = self.view.read().unwrap();
         if let Some(t) = ticket {
             ensure!(target == &t.target, "probe target mismatch");
-            ensure!(
-                matches!(
-                    t.gateway.cfg.decide(target),
-                    Decision::Group | Decision::Fixed(_)
-                ),
-                "probe cannot verify a bypass"
-            );
-            if let Decision::Fixed(i) = t.gateway.cfg.decide(target) {
-                ensure!(t.path.index == i, "probe route mismatch");
+            match t.gateway.cfg.decide(target) {
+                Decision::Group => {}
+                Decision::Fixed(i) => ensure!(t.path.index == i, "probe route mismatch"),
+                _ => bail!("probe cannot verify a bypass"),
             }
             let _ = t.receipt.send(t.path);
             return Ok(Route {
@@ -198,10 +195,19 @@ impl App {
         if route.path.is_some() && route.path == view.active {
             self.stats.observed.store(route.serial, Relaxed);
             self.stats.last_business.store(epoch(), Relaxed);
+            self.stats
+                .business_events
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
-    fn recent(&self, serial: u64) -> bool {
-        self.stats.observed.load(Relaxed) == serial
+    fn business_events(&self) -> u64 {
+        self.stats
+            .business_events
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn recent(&self, serial: u64, since: u64) -> bool {
+        self.business_events() != since
+            && self.stats.observed.load(Relaxed) == serial
             && epoch().saturating_sub(self.stats.last_business.load(Relaxed)) < 30
     }
     pub fn observe<'a>(
@@ -219,6 +225,7 @@ impl App {
             io,
             read_at: 0,
             wrote_at: 0,
+            reported_at: 0,
         }
     }
     pub fn status(&self) -> Value {
@@ -261,6 +268,7 @@ pub struct Observed<'a> {
     io: &'a mut BoxIo,
     read_at: u64,
     wrote_at: u64,
+    reported_at: u64,
 }
 impl Observed<'_> {
     fn note(&mut self, read: bool) {
@@ -273,8 +281,11 @@ impl Observed<'_> {
         } else {
             self.wrote_at = now
         }
-        if self.read_at.abs_diff(self.wrote_at) <= 15 {
-            self.app.activity(self.route, self.transparent)
+        if self.read_at.min(self.wrote_at) > self.reported_at
+            && self.read_at.abs_diff(self.wrote_at) <= 15
+        {
+            self.reported_at = now;
+            self.app.activity(self.route, self.transparent);
         }
     }
 }
@@ -333,7 +344,7 @@ pub async fn serve(
     // Load a ready receipt before the first path decision. A fresh runtime
     // must be able to revalidate the last WARP path without racing enrollment.
     // In auto mode a bad receipt is diagnosed by the background worker.
-    let cached = if warp_mode == WarpMode::Auto {
+    let cached = if warp_mode != WarpMode::Off {
         warp::enroll::load(&state).unwrap_or_default()
     } else {
         None
@@ -373,9 +384,13 @@ pub async fn serve(
         epoch: AtomicU64::new(1),
     });
     if warp_mode == WarpMode::Required {
-        client
-            .set(warp::enroll::prepare(&app.state, consent).await?)
-            .await;
+        // A validated ready receipt needs no registration client or second
+        // disk read. Incomplete journals still take the locked enrollment path.
+        if !client.ready().await {
+            client
+                .set(warp::enroll::prepare(&app.state, consent).await?)
+                .await;
+        }
         client
             .tunnel()
             .await
@@ -465,15 +480,29 @@ async fn isolated_daemon() {
     let state = State::open(crate::state::default_path().unwrap(), true).unwrap();
     let mut transport = warp::Transport::Auto;
     if std::env::var_os("LAB_MASQUE").is_some() {
-        assert!(
-            c.nodes
-                .iter()
-                .all(|n| n.addr.host == "192.0.2.77" && (38170..=38181).contains(&n.addr.port))
-        );
         #[cfg(target_os = "linux")]
-        assert_eq!(c.warp, WarpMode::Auto);
+        let dual = false;
         #[cfg(target_os = "macos")]
-        assert_eq!(c.warp, WarpMode::Required);
+        let dual = std::env::var("LAB_DUAL_INGRESS").as_deref() == Ok("1");
+        if dual {
+            assert_eq!(c.warp, WarpMode::Auto);
+            assert_eq!(c.nodes.len(), 2);
+            assert!(
+                c.nodes
+                    .iter()
+                    .all(|n| n.addr.host == "127.0.0.1" && (38170..=38171).contains(&n.addr.port))
+            );
+        } else {
+            assert!(
+                c.nodes
+                    .iter()
+                    .all(|n| n.addr.host == "192.0.2.77" && (38170..=38181).contains(&n.addr.port))
+            );
+            #[cfg(target_os = "linux")]
+            assert_eq!(c.warp, WarpMode::Auto);
+            #[cfg(target_os = "macos")]
+            assert_eq!(c.warp, WarpMode::Required);
+        }
         warp::stack::lab::start(&state).await.unwrap();
         transport = if std::env::var_os("LAB_H3").is_some() {
             warp::Transport::H3

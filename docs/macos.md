@@ -115,6 +115,19 @@ Set `cli` to the extracted executable and `test_bin` to the test executable buil
 
 The local protocol matrices use ephemeral certificates, distinct per-listener markers and loopback-bound servers. The CLI port is dynamically allocated. Reserved fixture ports are in the ranges 38170–38181, 39200–39209, 39300–39309 and port 39600. A conflict aborts the fixture. The ordinary, HTTP/2 and HTTP/3 runs are separate. HTTP/2 and HTTP/3 use a synthetic identity and a test-only CONNECT-IP peer. No real WARP enrollment is performed. The local matrix cannot establish public WARP compatibility for macOS.
 
+## Measure the mixed listener and routing policy
+
+Run one worker at a time. Add the same watched process IDs as above. Every mode here is restricted to synthetic loopback traffic.
+
+```sh
+python3 tests/macos/guard.py perf --cli "$cli" --count 100
+python3 tests/macos/guard.py bench5 --cli "$cli" --test "$test_bin" --reference "$reference" --count 100
+python3 tests/macos/guard.py routing --cli "$cli" --test "$test_bin" --reference "$reference" --timeout 150
+python3 tests/macos/guard.py faultwarp --cli "$cli" --test "$test_bin" --reference "$reference" --timeout 310
+```
+
+`perf` measures stock CLI loopback forwarding and verifies every byte. `bench5` measures fresh TLS connections over five independent server configurations. `routing` covers a primary outage, a slow peer, competing manual changes, rejection and recovery. `routing-base` records the first three measurements for an older binary without requiring the new timing or pairing behavior. Always use a matching binary and test harness. `faultwarp` uses the normal 15 s and 60 s clocks, a local HTTP/3 peer and distinct server markers for both ingresses. Only this unprivileged loopback test can use a 330 s guard. The signed trial keeps its separate limit.
+
 ## Reproduce the bridge and rollback checks
 
 After the build steps above, point `test_bin` and `reference` to the test executable and local independent server as described above. On a machine with other clients, include their PIDs in the guard arguments. The guard compares watched listeners and process start times, the proxy, DNS, default routes and existing proxy extensions. It never signals those PIDs.

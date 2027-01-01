@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     time::Instant,
 };
 pub static DIAGNOSTIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -40,16 +40,42 @@ pub async fn https(io: BoxIo, host: &str) -> Result<()> {
     )
     .await?;
     tls.flush().await?;
-    let mut line = String::new();
-    BufReader::new(tls.take(8192))
-        .read_line(&mut line)
+    response(tls).await
+}
+
+// Require a complete bounded HTTP response header. An unterminated status
+// line, a captive portal redirect or an echoed request is not a healthy path.
+async fn response(input: impl AsyncRead + Unpin) -> Result<()> {
+    let mut input = BufReader::with_capacity(1024, input.take(8192));
+    let mut line = Vec::with_capacity(128);
+    input
+        .read_until(b'\n', &mut line)
         .await
         .context("target response")?;
     ensure!(
-        line.starts_with("HTTP/1.") && line.split_whitespace().nth(1) == Some("204"),
+        line.ends_with(b"\r\n")
+            && (line.starts_with(b"HTTP/1.1 204 ")
+                || line.starts_with(b"HTTP/1.0 204 ")
+                || matches!(line.as_slice(), b"HTTP/1.0 204\r\n" | b"HTTP/1.1 204\r\n"))
+            && !line[..line.len() - 2].contains(&b'\r'),
         "target expected HTTP 204"
     );
-    Ok(())
+    loop {
+        line.clear();
+        input
+            .read_until(b'\n', &mut line)
+            .await
+            .context("target response")?;
+        if line == b"\r\n" {
+            return Ok(());
+        }
+        ensure!(
+            line.ends_with(b"\r\n")
+                && !line[..line.len() - 2].contains(&b'\r')
+                && line.iter().position(|&c| c == b':').is_some_and(|n| n > 0),
+            "invalid target response"
+        );
+    }
 }
 
 pub async fn via(g: &Gateway, path: Path, site: usize, cold: bool) -> Result<()> {
@@ -150,4 +176,38 @@ pub async fn diagnostic(g: &Gateway, path: Path, budget: u64, datagrams: bool) -
     }
     ensure!(!failed, "path verification failed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_complete_204_responses_are_healthy() {
+        for message in [
+            "HTTP/1.0 204\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\nDate: x\r\n\r\n",
+        ] {
+            assert!(response(message.as_bytes()).await.is_ok());
+        }
+        for message in [
+            "HTTP/1.1 204",
+            "HTTP/1.1 204 No Content\r\n",
+            "HTTP/1.1 204 OK\r\nX: y\r\n",
+            "HTTP/1.x 204 OK\r\n\r\n",
+            "HTTP/1.1 2040\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n\r\n",
+            "HTTP/1.1 302 Redirect\r\n\r\n",
+            "HTTP/1.1 204 OK\r\nbad\r\n\r\n",
+            "HTTP/1.1 204 OK\r\n\rHTTP/1.1 200 OK\r\n\r\n",
+        ] {
+            assert!(response(message.as_bytes()).await.is_err());
+        }
+        let mut full = String::from("HTTP/1.1 204 OK\r\nX: ");
+        full.extend(std::iter::repeat_n('x', 8192 - 4 - full.len()));
+        full.push_str("\r\n\r\n");
+        assert!(response(full.as_bytes()).await.is_ok());
+        full.insert(20, 'x');
+        assert!(response(full.as_bytes()).await.is_err());
+    }
 }

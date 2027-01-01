@@ -33,6 +33,12 @@ HTTPS_PROXY=http://127.0.0.1:7897 git ls-remote https://github.com/AtomHop/atomh
 
 显式入口支持 HTTP CONNECT、SOCKS5 CONNECT 和 SOCKS5 UDP ASSOCIATE。上面的环境变量只对这一条 Git 命令生效。忽略代理设置的应用可以使用透明接管。
 
+## 自动选路
+
+运行 `atomhop use auto` 恢复自动选路。当前路径每 15 秒检查一次，普通节点和已参与选优的 WARP 路径每 60 秒比较一次。主站未通过时再请求备用站。每个目标分别限时 2 秒，必须收到完整的 HTTPS 204 响应头。
+
+候选要连续三轮在同一个目标上快至少 30 毫秒才会触发提速切换。两次独立检查都无法访问两个目标时，可以跳过保护期处理故障。若两次失败之间仍有当前路径的双向业务，继续观察。执行切换前，程序会通过本地 SOCKS5 入口另建连接验证目标路径。可用 `atomhop status --json` 查看已生效的入口和原因。参见[选路与性能实测](performance.zh-CN.md)。
+
 ## WARP 与出口
 
 `atomhop.warp.mode` 可取 `off`、`auto` 或 `required`。默认关闭。自动模式下，WARP 不可用时仍会尝试普通节点。强制模式需要可用的 WARP 身份和隧道。

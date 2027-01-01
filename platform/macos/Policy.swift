@@ -13,7 +13,7 @@ enum Names {
     static let profile = "AtomHop Capture"
     static let key = "io.atomhop.capture.session.v1"
     static let version = 1
-    static let build = "2"
+    static let build = "3"
     static let testHosts: Set<String> = ["192.0.2.76", "2001:db8::76"]
 }
 

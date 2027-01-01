@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
     sync::{Semaphore, mpsc, watch},
     time::{Instant, timeout},
@@ -28,13 +28,14 @@ enum Request {
     Associate(u16),
 }
 
-async fn parse(client: &mut TcpStream) -> Result<Request> {
+async fn parse(client: &mut BufReader<TcpStream>) -> Result<Request> {
     let first = client.read_u8().await?;
     if first == 5 {
         let n = client.read_u8().await?;
-        let mut choices = vec![0; n as usize];
-        client.read_exact(&mut choices).await?;
-        if !choices.contains(&0) {
+        let mut choices = [0; 255];
+        let offered = &mut choices[..usize::from(n)];
+        client.read_exact(offered).await?;
+        if !offered.contains(&0) {
             client.write_all(&[5, 255]).await?;
             bail!("no SOCKS auth method")
         }
@@ -51,7 +52,7 @@ async fn parse(client: &mut TcpStream) -> Result<Request> {
                     _ => bail!("SOCKS UDP source must be local"),
                 };
                 ensure!(
-                    ip.is_unspecified() || ip == client.peer_addr()?.ip(),
+                    ip.is_unspecified() || ip == client.get_ref().peer_addr()?.ip(),
                     "untrusted UDP client address"
                 );
                 Ok(Request::Associate(client.read_u16().await?))
@@ -62,10 +63,16 @@ async fn parse(client: &mut TcpStream) -> Result<Request> {
             }
         }
     } else {
-        let mut h = vec![first];
+        // Keep any pipelined TLS bytes in the same reader until the relay
+        // takes over. Limit bytes *before* waiting for the next line break.
+        let mut h = Vec::with_capacity(256);
+        h.push(first);
+        let mut header = client.take(16384 - 1);
         while !h.ends_with(b"\r\n\r\n") {
-            ensure!(h.len() < 16384, "HTTP header limit");
-            h.push(client.read_u8().await?);
+            ensure!(
+                header.read_until(b'\n', &mut h).await? > 0,
+                "HTTP header truncated or too long"
+            );
         }
         let request = std::str::from_utf8(&h).context("HTTP header encoding")?;
         let mut words = request
@@ -86,11 +93,12 @@ async fn parse(client: &mut TcpStream) -> Result<Request> {
     }
 }
 
-async fn accept(mut client: TcpStream, app: Arc<App>) -> Result<()> {
+async fn accept(client: TcpStream, app: Arc<App>) -> Result<()> {
     let peer = client.peer_addr()?;
     ensure!(peer.ip().is_loopback(), "loopback required");
     client.set_nodelay(true)?;
     let ticket = app.take_ticket(peer);
+    let mut client = BufReader::with_capacity(2048, client);
     match timeout(SETUP, parse(&mut client)).await?? {
         Request::Associate(port) => {
             ensure!(ticket.is_none(), "invalid verification protocol");
@@ -128,13 +136,25 @@ async fn accept(mut client: TcpStream, app: Arc<App>) -> Result<()> {
                     .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     .await?;
             }
-            relay(client, remote, route, &app, verification, false).await
+            if client.buffer().is_empty() {
+                relay(
+                    client.into_inner(),
+                    remote,
+                    route,
+                    &app,
+                    verification,
+                    false,
+                )
+                .await
+            } else {
+                relay(client, remote, route, &app, verification, false).await
+            }
         }
     }
 }
 
 pub(crate) async fn relay(
-    mut client: TcpStream,
+    mut client: impl AsyncRead + AsyncWrite + Unpin,
     mut remote: BoxIo,
     route: Route,
     app: &App,
@@ -145,7 +165,8 @@ pub(crate) async fn relay(
         app.opened(&route, false, transparent);
     }
     let mut observed = app.observe(&route, probe, transparent, &mut remote);
-    tokio::io::copy_bidirectional(&mut client, &mut observed).await?;
+    tokio::io::copy_bidirectional_with_sizes(&mut client, &mut observed, 16 * 1024, 32 * 1024)
+        .await?;
     Ok(())
 }
 
@@ -190,17 +211,24 @@ impl UdpSessions {
         data: Bytes,
         hostname: Option<&str>,
     ) {
-        self.sessions
-            .retain(|_, s| !s.send.is_closed() && s.last.elapsed() < Duration::from_secs(90));
         let Ok(route) = self.app.route_named(&target, None, hostname) else {
             return;
         };
         let key = (source, target.clone(), cookie, route.serial);
-        if let Some(s) = self.sessions.get_mut(&key) {
-            s.last = Instant::now();
+        let now = Instant::now();
+        let alive = |s: &Association| {
+            !s.send.is_closed() && now.duration_since(s.last) < Duration::from_secs(90)
+        };
+        if let Some(s) = self.sessions.get_mut(&key)
+            && alive(s)
+        {
+            s.last = now;
             let _ = s.send.try_send(data);
             return;
         }
+        // Established flows should pay for one hash lookup, not a scan of
+        // every client and destination on each datagram.
+        self.sessions.retain(|_, s| alive(s));
         if self.sessions.len() >= 128 {
             // A burst of independent DNS queries must not block all new
             // destinations for the entire idle timeout.
@@ -238,7 +266,7 @@ impl UdpSessions {
                         last_tx=Some(Instant::now());
                     }else{break},
                     reply=pipe.rx.recv()=>if let Some(data)=reply{
-                        if last_tx.is_some_and(|sent|sent.elapsed()<Duration::from_secs(15)){app.activity(&route,transparent);}
+                        if last_tx.take().is_some_and(|sent|sent.elapsed()<Duration::from_secs(15)){app.activity(&route,transparent);}
                         if responses.send((source,target.clone(),cookie,data)).await.is_err(){break}
                     }else{break},
                     _=responses.closed()=>break,
@@ -248,12 +276,12 @@ impl UdpSessions {
         });
     }
 }
-async fn associate(mut tcp: TcpStream, port: u16, app: Arc<App>) -> Result<()> {
+async fn associate(mut tcp: BufReader<TcpStream>, port: u16, app: Arc<App>) -> Result<()> {
     let server = UdpSocket::bind((LOCAL, 0)).await?;
     let mut head = vec![5, 0, 0];
     head.extend(Target::from(server.local_addr()?).encode(false));
     tcp.write_all(&head).await?;
-    let source = tcp.peer_addr()?.ip();
+    let source = tcp.get_ref().peer_addr()?.ip();
     let mut bound = port;
     let mut packet = vec![0u8; 65536];
     let mut sessions = UdpSessions::new(app, false);

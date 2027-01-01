@@ -52,8 +52,8 @@ sudo bash tests/linux/suite.sh "$cli" "$test_bin" "$reference" stability
 
 | Suite | Checks |
 |---|---|
-| `quick` | Unit tests, CLI under an unprivileged UID, independent protocol interop, capture and cleanup, small HTTP/2 and HTTP/3 matrices, bad authentication, bad reloads, port rotation, application traffic, independent probe deadlines, resolver attribution and network changes |
-| `full` | All quick checks with 100 fresh connections in every matrix cell, independent listener restarts, AnyTLS idle recycling, ordinary and WARP fault scenarios at real timer intervals |
+| `quick` | Unit tests, CLI under an unprivileged UID, independent protocol interop, capture and cleanup, small HTTP/2 and HTTP/3 matrices, bad authentication, bad reloads, port rotation, application traffic, independent probe deadlines, resolver attribution and tunnel replacement after a network change |
+| `full` | All quick checks with 100 fresh connections in every matrix cell, independent listener restarts, AnyTLS idle recycling, recovery during a search across 60 slow peers, ordinary and WARP fault scenarios at real timer intervals |
 | `lifetime` | Checks that the socket backing an actively used Hysteria 2 session stays open for 615 seconds. It then checks idle retirement and a clean reconnection |
 | `stability` | Two simultaneous two-hour runs, each with its own cgroup, isolated addresses, fixture servers and process. One begins on ordinary ingress and the other on a local HTTP/3 MASQUE peer |
 

@@ -163,6 +163,12 @@ def run(args, root):
         cmd = [sys.executable, "-c", "import sys,subprocess;subprocess.run([sys.executable,'-c',"
                + repr(inner) + "])"]
         deadline = 2.5
+    elif args.mode == "perf":
+        if not args.cli or not args.cli.is_file():
+            raise ValueError("provide the explicit CLI executable")
+        cmd = [sys.executable, str(Path(__file__).resolve().with_name("performance.py")),
+               str(args.cli.resolve()), str(args.count)]
+        deadline = args.timeout
     elif args.mode == "units":
         if not args.test or not args.test.is_file():
             raise ValueError("provide the Swift test peer")
@@ -255,8 +261,9 @@ if __name__ == "__main__":
     if sys.platform != "darwin" or os.geteuid() == 0 or not __debug__:
         raise SystemExit("requires unprivileged macOS with Python assertions enabled")
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=["watchdog", "cli", "ordinary", "h2", "h3", "units",
-                                   "flow", "flow-h2", "flow-h3", "rollback", "signed"])
+    p.add_argument("mode", choices=["watchdog", "cli", "ordinary", "h2", "h3", "units", "perf",
+                                   "flow", "flow-h2", "flow-h3", "rollback", "signed",
+                                   "routing", "routing-base", "bench5", "faultwarp"])
     p.add_argument("--watch-pid", type=int, action="append", default=[])
     p.add_argument("--cli", type=Path)
     p.add_argument("--test", type=Path)
@@ -266,7 +273,8 @@ if __name__ == "__main__":
     p.add_argument("--count", type=int, default=100)
     p.add_argument("--timeout", type=int, default=90)
     opts = p.parse_args()
-    if not 1 <= opts.count <= 100 or not 5 <= opts.timeout <= 180 or any(i <= 1 for i in opts.watch_pid):
+    longest = 330 if opts.mode == "faultwarp" else 180
+    if not 1 <= opts.count <= 100 or not 5 <= opts.timeout <= longest or any(i <= 1 for i in opts.watch_pid):
         raise SystemExit("invalid limit or PID")
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="ah-", dir="/private/tmp") as d:

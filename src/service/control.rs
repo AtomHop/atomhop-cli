@@ -96,12 +96,17 @@ async fn client(
         _ => {
             let (reply, rx) = oneshot::channel();
             let slot = tx.try_reserve().context("controller busy")?;
-            let epoch = app.epoch.fetch_add(1, Relaxed) + 1;
-            slot.send(Task {
-                command,
-                epoch,
-                reply,
-            });
+            {
+                // Queue order and publication order must agree even when
+                // two client threads submit commands concurrently.
+                let _gate = app.view.write().unwrap();
+                let epoch = app.epoch.fetch_add(1, Relaxed) + 1;
+                slot.send(Task {
+                    command,
+                    epoch,
+                    reply,
+                });
+            }
             match rx.await? {
                 Ok(()) => app.status(),
                 Err(e) => json!({"error":e.to_string(),"code":error::classify(&e)}),

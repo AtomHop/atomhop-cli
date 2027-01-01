@@ -16,6 +16,9 @@ import uuid
 tests = Path(__file__).resolve().parents[1]
 clients = tests / "linux"
 mode, cli, test, reference, count, *peer = sys.argv[1:]
+scenario = mode if mode in {"routing", "routing-base", "bench5", "faultwarp"} else None
+if scenario:
+    mode = "ordinary"
 has_flow = mode in {"flow", "flow-h2", "flow-h3", "rollback"}
 if has_flow:
     assert len(peer) == 1 and Path(peer[0]).is_file()
@@ -153,6 +156,13 @@ def check_matrix():
     tls.set_alpn_protocols(["http/1.1"])
     matrix.responder("127.0.0.1", 39600, "handshake", tls)
     matrix.add_reality(server, conf)
+    if scenario == "faultwarp":
+        # Two independent destinations for each node. Only the isolated
+        # tunnel's virtual TCP endpoint can reach the second marker.
+        for i in range(2):
+            original = copy.deepcopy(server["inbounds"][i])
+            original.update(tag="warp-" + original["tag"], listen_port=38175+i)
+            server["inbounds"][i+5] = original
     # No listener outside IPv4 loopback. Each inbound has its own local
     # HTTPS and DNS destination. Unknown requests are denied at the server.
     routes = []
@@ -181,6 +191,11 @@ def check_matrix():
             {"platform": "macos", "signing-id": "org.example.flow", "team-id": "ABCDEFGHIJ"}]}
         conf["rules"] = ["DOMAIN,deny.invalid,REJECT", "MATCH,PROXY"]
     conf["atomhop"]["warp"] = {"mode": "required" if via else "off"}
+    if scenario:
+        limit = {"faultwarp": 2, "bench5": 5}.get(scenario, 3)
+        conf["proxies"] = conf["proxies"][:limit]
+        if scenario == "faultwarp":
+            conf["atomhop"]["warp"]["mode"] = "auto"
     for node in conf["proxies"]:
         assert node["server"] == "127.0.0.1"
         if via:
@@ -193,6 +208,8 @@ def check_matrix():
     if via:
         env["LAB_MASQUE"] = "1"
         env["LAB_H3" if mode == "h3" else "LAB_IP_FRAGMENT"] = "1"
+    if scenario == "faultwarp":
+        env.update(LAB_MASQUE="1", LAB_H3="1", LAB_DUAL_INGRESS="1")
     health = socket.socket()
     # Reserve the synthetic data-plane check destination. An occupied
     # fixture port always aborts the test, never an existing listener.
@@ -216,7 +233,7 @@ def check_matrix():
             raise RuntimeError("test server did not listen")
         time.sleep(.2)
         assert server_proc.poll() is None
-        if not via and not has_flow:
+        if not via and not has_flow and not scenario:
             # Stock binary checks run before the test-only trust anchor is enabled.
             matrix.stock_checks()
         if has_flow:
@@ -235,6 +252,12 @@ def check_matrix():
         assert not first["capture"]["attached"] and not first["capture"]["tun"]
         assert first["capture"]["backend"] == ("macos-flow-fixture" if session else "explicit-only")
         assert first["warp"]["in_use"] == via
+        if scenario:
+            import routing
+            routing.exercise(scenario, matrix, port, cert, request, count)
+            run(cli, "stop")
+            assert daemon.wait(timeout=8) == 0 and not (state / "control.sock").exists()
+            return
         if session:
             assert first["capture"]["requested"] and not first["capture"]["verified"]
             n = flows.denied(session)

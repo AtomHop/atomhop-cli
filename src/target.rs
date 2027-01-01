@@ -6,24 +6,25 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-pub(crate) fn route_source() -> Option<IpAddr> {
+pub(crate) type Sources = [Option<IpAddr>; 2];
+
+pub(crate) fn route_source() -> Option<Sources> {
     use std::net::UdpSocket;
     #[cfg(all(test, target_os = "macos"))]
     if std::env::var("ATOMHOP_LOOPBACK_LAB").as_deref() == Ok("1") {
-        return Some(std::net::Ipv4Addr::LOCALHOST.into());
+        return Some([Some(std::net::Ipv4Addr::LOCALHOST.into()), None]);
     }
     // UDP connect performs a kernel route lookup without sending a packet.
-    for (local, remote) in [
+    let sources = [
         ("0.0.0.0:0", "1.1.1.1:443"),
         ("[::]:0", "[2606:4700:4700::1111]:443"),
-    ] {
-        if let Ok(s) = UdpSocket::bind(local)
-            && s.connect(remote).is_ok()
-        {
-            return Some(s.local_addr().ok()?.ip());
-        }
-    }
-    None
+    ]
+    .map(|(local, remote)| {
+        let s = UdpSocket::bind(local).ok()?;
+        s.connect(remote).ok()?;
+        Some(s.local_addr().ok()?.ip())
+    });
+    sources.iter().any(Option::is_some).then_some(sources)
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Target {
@@ -57,6 +58,16 @@ impl Target {
     }
 
     pub async fn resolve(&self, family: Option<u8>) -> Result<Vec<SocketAddr>> {
+        if let Some(ip) = self.ip() {
+            ensure!(
+                !matches!(
+                    (ip, family),
+                    (IpAddr::V4(_), Some(6)) | (IpAddr::V6(_), Some(4))
+                ),
+                "no address for requested family"
+            );
+            return Ok(vec![SocketAddr::new(ip, self.port)]);
+        }
         let mut all: Vec<_> = tokio::net::lookup_host((self.host.as_str(), self.port))
             .await
             .context("name resolution failed")?

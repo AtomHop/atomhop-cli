@@ -58,11 +58,16 @@ jobs:
           python3 tests/macos/guard.py watchdog
           python3 tests/macos/guard.py units --test dist/fixtures/FlowFixture
           python3 tests/macos/guard.py cli --cli dist/atomhop-*/atomhop --test "$test_bin"
+          python3 tests/macos/guard.py perf --cli dist/atomhop-*/atomhop --count 20
           reference=$(python3 tests/fixtures/ci_server.py)
-          for mode in ordinary h2 h3; do
+          for mode in ordinary h2 h3 bench5 routing; do
             python3 tests/macos/guard.py "$mode" --cli dist/atomhop-*/atomhop --test "$test_bin" \
               --reference "$reference" --count 5 --timeout 150
           done
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            python3 tests/macos/guard.py faultwarp --cli dist/atomhop-*/atomhop --test "$test_bin" \
+              --reference "$reference" --timeout 310
+          fi
           binary="dist/capture/AtomHop Capture.app/Contents/MacOS/atomhop"
           python3 tests/macos/guard.py cli --cli "$binary" --test "$test_bin"
           for mode in rollback flow flow-h2 flow-h3; do
