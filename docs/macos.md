@@ -1,6 +1,8 @@
 # AtomHop on Apple Silicon
 
-The standalone CLI requires macOS 13 or later. Explicit HTTP CONNECT and SOCKS5 clients need no extra software. The [desktop app](https://github.com/AtomHop/atomhop) links the shared Rust library and keeps a separate profile.
+The standalone CLI requires macOS 13 or later. Explicit HTTP CONNECT and SOCKS5 clients need no extra software. The [desktop app](https://github.com/AtomHop/AtomHop) links the shared Rust library and keeps a separate profile.
+
+The Homebrew command `atomhop` opens the Mac app. If you use both, keep the CLI in its extracted directory and run `./atomhop` there or use its absolute path.
 
 ## Routing selected applications
 
@@ -38,7 +40,7 @@ atomhop:
 
 ## Build and signature
 
-`bash scripts/build-macos.sh` makes an ad-hoc signed, standalone CLI for local testing. The official ProxyBridge client and its extension keep the provider's signatures. They are not redistributed. The AtomHop build is not Developer ID signed or notarized. The [Homebrew tap](https://github.com/AtomHop/homebrew-tap) distributes AtomHop Desktop.
+`bash scripts/build-macos.sh` makes an ad-hoc signed, standalone CLI for local testing. The official ProxyBridge client and its extension keep the provider's signatures. They are not redistributed. The AtomHop build is not Developer ID signed or notarized. The [Homebrew tap](https://github.com/AtomHop/homebrew-tap) distributes AtomHop for Mac.
 
 ## Test guard
 

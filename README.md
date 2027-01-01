@@ -6,7 +6,7 @@ A native, TUN-free network layer for AI agents.
 
 AtomHop routes network connections from a local HTTP CONNECT or SOCKS5 client. On Linux, it can also route TCP and UDP from selected UIDs or cgroups, including applications that ignore proxy environment variables. The CLI runs in the foreground. The same executable controls the running instance.
 
-**v0.1.0-alpha.6 preview for Linux x86-64 and Apple Silicon.** Get the [standalone CLI and checksums](https://github.com/AtomHop/atomhop-cli/releases/tag/v0.1.0-alpha.6) and follow the [download instructions](docs/quickstart.md#download-and-verify). For a graphical interface, install [AtomHop Desktop](https://github.com/AtomHop/atomhop) on macOS. Both use the same Rust engine.
+**v0.1.0-alpha.6 preview for Linux x86-64 and Apple Silicon.** Get the [standalone CLI and checksums](https://github.com/AtomHop/atomhop-cli/releases/tag/v0.1.0-alpha.6) and follow the [download instructions](docs/quickstart.md#download-and-verify). For a graphical interface, install [AtomHop for Mac](https://github.com/AtomHop/AtomHop). Both use the same Rust engine.
 
 | Use | Runtime |
 |---|---|

@@ -1,6 +1,6 @@
 # AtomHop CLI quick start
 
-The CLI runs on Linux x86-64 and Apple Silicon. Linux uses embedded eBPF on cgroup v2, with UID or cgroup selectors. It has no ProxyBridge dependency. Routing selected Mac apps requires the official ProxyBridge CLI. For a graphical interface, install [AtomHop Desktop](https://github.com/AtomHop/atomhop). Read the [Mac safety notes](macos.md) before using AtomHop alongside an existing network client.
+The CLI runs on Linux x86-64 and Apple Silicon. Linux uses embedded eBPF on cgroup v2, with UID or cgroup selectors. It has no ProxyBridge dependency. Routing selected Mac apps requires the official ProxyBridge CLI. For a graphical interface, install [AtomHop for Mac](https://github.com/AtomHop/AtomHop). Read the [Mac safety notes](macos.md) before using AtomHop alongside an existing network client.
 
 ## Download and verify
 
