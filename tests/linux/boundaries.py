@@ -62,6 +62,8 @@ def suite(source, root):
         ("rules:\n  - IP-CIDR6,::/0,REJECT\n", 0, b"Ignored fallback at overwrite line 2"),
         ("rules:\n  - DOMAIN," + secret + ".test,UNKNOWN\n", 2, b"Invalid overwrite at line 2"),
         ("rules:\n  - DOMAIN,example.org,PROXY\nproxies: []\n", 2, b"Invalid overwrite at line 3"),
+        ("rules:\n  - MATCH,DIREKT\n", 2, b"Invalid overwrite at line 2"),
+        ("rules:\n  - IP-CIDR,0.0.0.0/0,PROX\n", 2, b"Invalid overwrite at line 2"),
         ("#" * (128 * 1024 + 1), 2, b"128 KiB"),
     ]:
         prefix.write_text(rules)

@@ -76,8 +76,17 @@ impl Overwrite {
         }
         for (row, (i, _)) in doc.rules.iter().zip(rows) {
             let parts: Vec<_> = row.split(',').map(str::trim).collect();
-            let (test, action) = match parts.as_slice() {
-                ["MATCH", s] if !s.is_empty() => {
+            // Validate the action before deciding whether the fallback is
+            // protected. An ignored rule must not conceal a spelling mistake.
+            let action = |value: &str| match value {
+                "DIRECT" => Ok(Decision::Direct),
+                "PROXY" => Ok(Decision::Group),
+                "REJECT" => Ok(Decision::Reject),
+                _ => Err(invalid(i)),
+            };
+            let (test, value) = match parts.as_slice() {
+                ["MATCH", s] => {
+                    action(s)?;
                     out.ignored.push(i);
                     continue;
                 }
@@ -92,6 +101,7 @@ impl Overwrite {
                         return Err(invalid(i));
                     }
                     if net.prefix_len() == 0 {
+                        action(a)?;
                         out.ignored.push(i);
                         continue;
                     }
@@ -99,13 +109,10 @@ impl Overwrite {
                 }
                 _ => return Err(invalid(i)),
             };
-            let action = match action {
-                "DIRECT" => Decision::Direct,
-                "PROXY" => Decision::Group,
-                "REJECT" => Decision::Reject,
-                _ => return Err(invalid(i)),
-            };
-            out.rules.push(Rule { test, action });
+            out.rules.push(Rule {
+                test,
+                action: action(value)?,
+            });
         }
         Ok(out)
     }
@@ -186,6 +193,20 @@ mod tests {
             Some(Decision::Reject)
         );
     }
+    #[test]
+    fn invalid_actions_block_saving_even_on_protected_fallbacks() {
+        for rule in [
+            "MATCH,DIREKT",
+            "MATCH,",
+            "IP-CIDR,0.0.0.0/0,PROX",
+            "IP-CIDR6,::/0,,no-resolve",
+        ] {
+            let input = format!("rules:\n - DOMAIN,docs.example.org,PROXY\n - {rule}");
+            let err = Overwrite::parse(input.as_bytes()).err().unwrap();
+            assert_eq!(err.to_string(), "Invalid overwrite at line 3");
+        }
+    }
+
     #[test]
     fn invalid_input_is_redacted() {
         for text in [

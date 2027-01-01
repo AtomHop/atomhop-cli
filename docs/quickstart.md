@@ -4,19 +4,19 @@ The CLI runs on Linux x86-64 and Apple Silicon. Linux uses embedded eBPF on cgro
 
 ## Download and verify
 
-Download the archive matching your machine and its `.sha256` file from [CLI Releases](https://github.com/AtomHop/atomhop-cli/releases/tag/v0.1.0-alpha.9). In the directory containing both files, run the block for your platform. Stop if verification fails.
+Download the archive matching your machine and its `.sha256` file from [CLI Releases](https://github.com/AtomHop/atomhop-cli/releases/tag/v0.1.0-alpha.10). In the directory containing both files, run the block for your platform. Stop if verification fails.
 
 **Linux x86-64**
 
 ```sh
-archive=atomhop-v0.1.0-alpha.9-linux-x86_64.tar.gz
+archive=atomhop-v0.1.0-alpha.10-linux-x86_64.tar.gz
 sha256sum -c "$archive.sha256" && tar -xzf "$archive" && cd "${archive%.tar.gz}"
 ```
 
 **Apple Silicon, macOS 13 or later**
 
 ```sh
-archive=atomhop-v0.1.0-alpha.9-macos-arm64.tar.gz
+archive=atomhop-v0.1.0-alpha.10-macos-arm64.tar.gz
 shasum -a 256 -c "$archive.sha256" && tar -xzf "$archive" && cd "${archive%.tar.gz}"
 ```
 

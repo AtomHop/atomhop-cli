@@ -6,7 +6,7 @@ A native, TUN-free network layer for AI agents.
 
 AtomHop routes network connections from a local HTTP CONNECT or SOCKS5 client. On Linux, it can also route TCP and UDP from selected UIDs or cgroups, including applications that ignore proxy environment variables. The CLI runs in the foreground. The same executable controls the running instance.
 
-**Published preview v0.1.0-alpha.9 for Linux x86-64 and Apple Silicon.** Get the [standalone CLI and checksums](https://github.com/AtomHop/atomhop-cli/releases/tag/v0.1.0-alpha.9) and follow the [download instructions](docs/quickstart.md#download-and-verify). For a graphical interface, install [AtomHop for Mac](https://github.com/AtomHop/AtomHop). Both use the same Rust engine.
+**Published preview v0.1.0-alpha.10 for Linux x86-64 and Apple Silicon.** Get the [standalone CLI and checksums](https://github.com/AtomHop/atomhop-cli/releases/tag/v0.1.0-alpha.10) and follow the [download instructions](docs/quickstart.md#download-and-verify). For a graphical interface, install [AtomHop for Mac](https://github.com/AtomHop/AtomHop). Both use the same Rust engine.
 
 | Use | Runtime |
 |---|---|
@@ -110,4 +110,4 @@ The archive under `dist/` includes the executable, sample configurations, docume
 
 ## Shared engine
 
-The CLI is a client of the `atomhop_core` Rust library in [src/lib.rs](https://github.com/AtomHop/atomhop-cli/blob/v0.1.0-alpha.9/src/lib.rs). The native Mac app links that library at build time, with the CLI feature disabled. It owns an in-process session and receives snapshots without a control socket. Only macOS app routing starts a watchdog and the separate official provider. See the [native host interface](https://github.com/AtomHop/atomhop-cli/blob/v0.1.0-alpha.9/include/AtomHop.h) and [build instructions](docs/macos.md#native-host).
+The CLI is a client of the `atomhop_core` Rust library in [src/lib.rs](https://github.com/AtomHop/atomhop-cli/blob/v0.1.0-alpha.10/src/lib.rs). The native Mac app links that library at build time, with the CLI feature disabled. It owns an in-process session and receives snapshots without a control socket. Only macOS app routing starts a watchdog and the separate official provider. See the [native host interface](https://github.com/AtomHop/atomhop-cli/blob/v0.1.0-alpha.10/include/AtomHop.h) and [build instructions](docs/macos.md#native-host).
