@@ -1,6 +1,6 @@
 # Linux operations
 
-The supported build target in this preview is `x86_64-unknown-linux-musl`. Start with the explicit proxy on a loopback port. Agent programs may use the proxy independently, with no system settings changed.
+The supported build target in this preview is `x86_64-unknown-linux-musl`. The Linux executable includes its eBPF programs and runs without ProxyBridge. Start with the explicit proxy on a loopback port. Agent programs may use the proxy independently, with no system settings changed.
 
 ## Commands
 
@@ -29,7 +29,7 @@ HTTPS_PROXY=http://127.0.0.1:7897 git ls-remote https://github.com/AtomHop/atomh
 
 ## Transparent capture
 
-Read [the transparent example](../examples/linux.yaml) and verify each UID or cgroup against your own host. The example UID is a disposable test identity. Do not use it blindly. Give each Linux entry exactly one selector, either an integer `uid` or a `cgroup` path. A quoted UID, a combined selector or a path with `.` or `..` components is invalid. Matching by UID includes **every process with that effective UID**. Matching by cgroup uses the exact cgroup ID at startup. Restart after recreating a selected cgroup. `capture.scope` optionally limits all selectors to a subtree under `/sys/fs/cgroup/`.
+Read [the transparent example](../examples/linux.yaml) and verify each UID or cgroup against your own host. The example UID is a disposable test identity. Do not use it blindly. Give each Linux entry exactly one selector, either an integer `uid` or a `cgroup` path. A quoted UID, a combined selector or a path with `.` or `..` components is invalid. The eBPF socket hooks compare the UID returned by `bpf_get_current_uid_gid` within the capture scope. Processes sharing a UID can match the same rule. Use a separate cgroup to distinguish agents that share an account. Matching by cgroup uses the exact cgroup ID at startup. Restart after recreating a selected cgroup. `capture.scope` optionally limits all selectors to a subtree under `/sys/fs/cgroup/`.
 
 The Linux process needs cgroup v2, socket-address hooks, BPF links and `CAP_BPF` plus `CAP_NET_ADMIN` for transparent mode. Use a dedicated service account distinct from the target UID. Do not give those capabilities to an executable writable by other users. Confirm the OS authorization with `doctor`, then confirm actual attachment with `status --json`. Kernel policy can still reject attachment after a successful preflight. Falling back to explicit mode takes a deliberate YAML change.
 

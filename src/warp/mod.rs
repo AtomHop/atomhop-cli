@@ -1,6 +1,7 @@
 pub mod enroll;
 mod h2;
-#[derive(Default, Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum Transport {
     #[default]
     Auto,

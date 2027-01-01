@@ -1,5 +1,6 @@
 mod control;
 mod driver;
+pub mod embedded;
 mod measure;
 use crate::error;
 use crate::{
@@ -109,7 +110,7 @@ impl App {
     fn current(&self) -> View {
         self.view.read().unwrap().clone()
     }
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn verified_config(&self) -> Option<Arc<Config>> {
         let v = self.view.read().unwrap();
         (v.online && v.active.is_some()).then(|| v.gateway.cfg.clone())
@@ -369,41 +370,73 @@ fn watch_owner(enabled: bool) -> watch::Receiver<bool> {
 }
 
 async fn terminate() -> Result<()> {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate())?;
-        let mut hangup = signal(SignalKind::hangup())?;
-        tokio::select! { _=term.recv()=>{}, _=hangup.recv()=>{} }
-    }
-    #[cfg(windows)]
-    tokio::signal::windows::ctrl_break()?.recv().await;
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    tokio::select! { _=term.recv()=>{}, _=hangup.recv()=>{} }
     Ok(())
 }
 
-// Keep the native interface off the hot path. The owned service writes
-// directly to its parent. Idle applications do not spawn polling CLIs.
-async fn events(app: Arc<App>) {
+// Never hold the view lock while a slow consumer reads a snapshot.
+async fn events(app: Arc<App>, native: Option<std::sync::mpsc::SyncSender<Value>>) {
     use tokio::io::AsyncWriteExt;
-    let mut sink = tokio::io::stdout();
+    let mut output = native.is_none().then(tokio::io::stdout);
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut previous = Vec::new();
+    let mut previous = Value::Null;
     loop {
         ticker.tick().await;
-        let Ok(mut frame) = serde_json::to_vec(&app.status()) else {
-            return;
-        };
-        frame.push(b'\n');
-        if frame == previous {
+        let current = app.status();
+        if current == previous {
             continue;
         }
-        if sink.write_all(&frame).await.is_err() || sink.flush().await.is_err() {
-            return;
+        if let Some(sender) = &native {
+            use std::sync::mpsc::TrySendError;
+            match sender.try_send(current.clone()) {
+                Ok(()) => (),
+                Err(TrySendError::Full(_)) => {
+                    previous = Value::Null;
+                    continue;
+                }
+                Err(TrySendError::Disconnected(_)) => return,
+            }
+        } else if let Some(sink) = &mut output {
+            let Ok(mut frame) = serde_json::to_vec(&current) else {
+                return;
+            };
+            frame.push(b'\n');
+            if sink.write_all(&frame).await.is_err() || sink.flush().await.is_err() {
+                return;
+            }
         }
-        previous = frame;
+        previous = current;
     }
 }
+
+enum Host {
+    CommandLine { supervised: bool, stream: bool },
+    Native(embedded::Host),
+}
+
+impl Host {
+    async fn cancelled(&mut self) -> Result<()> {
+        match self {
+            Self::Native(host) => {
+                let _ = host.stop.changed().await;
+            }
+            Self::CommandLine { supervised, .. } => {
+                let mut owner = watch_owner(*supervised);
+                tokio::select! {
+                    _=owner.changed()=>{},
+                    result=terminate()=>return result,
+                    _=tokio::signal::ctrl_c()=>{},
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub async fn serve(
     file: PathBuf,
     state: State,
@@ -412,10 +445,31 @@ pub async fn serve(
     supervised: bool,
     stream: bool,
 ) -> Result<()> {
+    run(
+        file,
+        state,
+        consent,
+        transport,
+        Host::CommandLine { supervised, stream },
+    )
+    .await
+}
+
+async fn run(
+    file: PathBuf,
+    state: State,
+    consent: bool,
+    transport: warp::Transport,
+    mut host: Host,
+) -> Result<()> {
     let _guard = state.lock("instance.lock")?;
+    let native = matches!(host, Host::Native(_));
+    if native {
+        state.read_profile()?;
+    }
     let cfg = Config::read(&file)?;
     cfg.report_skipped();
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
     let mut capture = crate::capture::Controller::prepare(&cfg.capture).await?;
     let listener = TcpListener::bind((inbound::LOCAL, cfg.port))
         .await
@@ -423,7 +477,12 @@ pub async fn serve(
     #[cfg(target_os = "linux")]
     let mut capture = crate::capture::Controller::prepare(&cfg.capture).await?;
     let warp_mode = cfg.warp;
-    let consent = warp_mode != WarpMode::Off && warp::enroll::confirm(&state, consent);
+    let consent = warp_mode != WarpMode::Off
+        && if native {
+            consent
+        } else {
+            warp::enroll::confirm(&state, consent)
+        };
     // Load a ready receipt before the first path decision. A fresh runtime
     // must be able to revalidate the last WARP path without racing enrollment.
     // In auto mode a bad receipt is diagnosed by the background worker.
@@ -482,32 +541,44 @@ pub async fn serve(
         app.view.write().unwrap().warp_status = "tunnel_ready";
     }
     // No stale control path when mandatory enrollment or tunnel setup fails.
-    let listen = control::bind(&app.state)?;
+    let (controller, event_task) = match &mut host {
+        Host::CommandLine { stream, .. } => {
+            let listen = control::bind(&app.state)?;
+            let controller = tokio::spawn(control::listen(listen, app.clone(), tx, stop.clone()));
+            (
+                Some(controller),
+                stream.then(|| tokio::spawn(events(app.clone(), None))),
+            )
+        }
+        Host::Native(native) => {
+            native.connect(&app, tx);
+            (
+                None,
+                Some(tokio::spawn(events(
+                    app.clone(),
+                    Some(native.events.clone()),
+                ))),
+            )
+        }
+    };
     let service = tokio::spawn(inbound::serve(listener, app.clone(), shutdown.clone()));
-    let controller = tokio::spawn(control::listen(listen, app.clone(), tx, stop.clone()));
     let background = tokio::spawn(driver::run(app.clone(), rx, consent));
-    let event_task = stream.then(|| tokio::spawn(events(app.clone())));
     let mut done = shutdown;
-    let mut owner = watch_owner(supervised);
     // Run teardown even on rejected permissions, partial startup or host loss.
     let result: Result<()> = async {
-        let term = terminate();
+        let term = host.cancelled();
         tokio::pin!(term);
         tokio::select! {
             ready=capture.attach(app.clone(), done.clone())=>ready?,
             _=done.changed()=>return Ok(()),
-            _=owner.changed()=>return Ok(()),
             result=&mut term=>return result,
-            _=tokio::signal::ctrl_c()=>return Ok(()),
         }
         let active = app.current().gateway.cfg.capture.transparent();
         app.view.write().unwrap().captured = active && capture.is_system();
         tokio::select! {
             biased;
             _=done.changed()=>Ok(()),
-            _=owner.changed()=>Ok(()),
             result=&mut term=>result,
-            _=tokio::signal::ctrl_c()=>Ok(()),
             result=capture.monitor()=>result,
         }
     }
@@ -519,11 +590,14 @@ pub async fn serve(
         task.abort();
     }
     background.abort();
-    controller.abort();
+    if let Some(listener) = controller {
+        listener.abort();
+    }
     let (_, cleanup) = tokio::join!(service, capture.drain());
-    #[cfg(unix)]
-    let _ = std::fs::remove_file(app.state.path("control.sock"));
-    control::finish(&app, if cleanup.is_err() { &cleanup } else { &result }).await;
+    if !native {
+        let _ = std::fs::remove_file(app.state.path("control.sock"));
+        control::finish(&app, if cleanup.is_err() { &cleanup } else { &result }).await;
+    }
     cleanup?;
     result
 }
@@ -541,7 +615,7 @@ pub async fn doctor(c: &Config) -> Result<()> {
         c.port,
         c.nodes.len()
     );
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
     crate::capture::doctor(&c.capture).await?;
     #[cfg(target_os = "linux")]
     crate::capture::doctor(&c.capture)?;
@@ -574,7 +648,7 @@ async fn isolated_daemon() {
     if std::env::var_os("LAB_MASQUE").is_some() {
         #[cfg(target_os = "linux")]
         let dual = false;
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(target_os = "macos")]
         let dual = std::env::var("LAB_DUAL_INGRESS").as_deref() == Ok("1");
         if dual {
             assert_eq!(c.warp, WarpMode::Auto);
@@ -592,7 +666,7 @@ async fn isolated_daemon() {
             );
             #[cfg(target_os = "linux")]
             assert_eq!(c.warp, WarpMode::Auto);
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(target_os = "macos")]
             assert_eq!(c.warp, WarpMode::Required);
         }
         warp::stack::lab::start(&state).await.unwrap();
@@ -611,7 +685,7 @@ async fn isolated_daemon() {
 #[cfg(test)]
 fn ensure_isolated() {
     assert!(std::env::var_os("ATOMHOP_TEST_PIN").is_some());
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
     assert_eq!(std::env::var("ATOMHOP_LOOPBACK_LAB").as_deref(), Ok("1"));
     #[cfg(target_os = "linux")]
     assert_eq!(

@@ -3,33 +3,37 @@
 use super::{Config, V, WarpMode, credentials};
 use crate::{error, state::State};
 use anyhow::{Context, Result, ensure};
-use clap::Args;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use std::{io::Read, time::Duration};
+#[cfg(feature = "cli")]
+use std::io::Read;
+use std::time::Duration;
 
 pub const PROFILE: &str = "profile.json";
 const MAX: usize = 4 * 1024 * 1024;
 
-#[derive(Args)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Options {
     /// Read a single HTTPS subscription URL from stdin instead of YAML.
-    #[arg(long, conflicts_with = "reuse")]
+    #[cfg_attr(feature = "cli", arg(long, conflicts_with = "reuse"))]
+    #[serde(rename = "subscription")]
     url_stdin: bool,
     /// Reuse nodes from the previous import, replacing only local settings.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     reuse: bool,
-    #[arg(long, default_value_t=17897, value_parser=clap::value_parser!(u16).range(1024..))]
+    #[cfg_attr(feature = "cli", arg(long, default_value_t=17897, value_parser=clap::value_parser!(u16).range(1024..)))]
     mixed_port: u16,
-    #[arg(long, value_enum, default_value = "off")]
+    #[cfg_attr(feature = "cli", arg(long, value_enum, default_value = "off"))]
     warp_mode: WarpMode,
     /// Route just these exact applications through the external provider.
-    #[cfg(any(target_os = "macos", windows))]
-    #[arg(long = "app")]
+    #[cfg(target_os = "macos")]
+    #[cfg_attr(feature = "cli", arg(long = "app"))]
     apps: Vec<String>,
     /// Automatically stop the external session after 10–120 seconds.
-    #[cfg(any(target_os = "macos", windows))]
-    #[arg(long, requires="apps",value_parser=clap::value_parser!(u16).range(10..=120))]
+    #[cfg(target_os = "macos")]
+    #[cfg_attr(feature = "cli", arg(long, requires="apps",value_parser=clap::value_parser!(u16).range(10..=120)))]
     trial_seconds: Option<u16>,
 }
 
@@ -107,7 +111,7 @@ fn prepare(input: &[u8], opts: &Options) -> Result<(Value, Value)> {
     ensure!(list.len() <= 4096, "too many nodes");
     #[cfg(target_os = "linux")]
     let capture = json!({"mode":"explicit"});
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
     let capture = if opts.apps.is_empty() {
         json!({"mode":"explicit"})
     } else {
@@ -147,27 +151,47 @@ fn prepare(input: &[u8], opts: &Options) -> Result<(Value, Value)> {
     Ok((profile, info))
 }
 
+#[cfg(feature = "cli")]
 pub async fn run(state: &State, opts: Options) -> Result<Value> {
-    let _lock = state
-        .lock("instance.lock")
-        .map_err(error::or(error::INSTANCE))?;
     let mut input = Vec::new();
-    if opts.reuse {
-        input = state.read_profile()?;
-    } else {
+    if !opts.reuse {
         let limit = if opts.url_stdin { 16384 } else { MAX };
         std::io::stdin()
             .lock()
             .take(limit as u64 + 1)
             .read_to_end(&mut input)?;
         ensure!(input.len() <= limit, "input too large");
-        if opts.url_stdin {
-            input = download(&input)
-                .await
-                .map_err(error::or(error::UNAVAILABLE))?;
-        }
     }
-    let (profile, info) = prepare(&input, &opts).map_err(error::or(error::INVALID))?;
+    import(state, opts, &input).await
+}
+
+/// Import bytes supplied by the host. No arguments, environment or stdin.
+pub async fn import(state: &State, opts: Options, bytes: &[u8]) -> Result<Value> {
+    ensure!(opts.mixed_port >= 1024, "invalid mixed port");
+    ensure!(!(opts.reuse && opts.url_stdin), "conflicting sources");
+    #[cfg(target_os = "macos")]
+    ensure!(
+        opts.trial_seconds.is_none() || !opts.apps.is_empty(),
+        "trial needs an application"
+    );
+    let _lock = state
+        .lock("instance.lock")
+        .map_err(error::or(error::INSTANCE))?;
+    let owned;
+    let input = if opts.reuse {
+        ensure!(bytes.is_empty(), "unexpected input");
+        owned = state.read_profile()?;
+        &owned[..]
+    } else if opts.url_stdin {
+        ensure!(bytes.len() <= 16384, "subscription URL too long");
+        owned = download(bytes)
+            .await
+            .map_err(error::or(error::UNAVAILABLE))?;
+        &owned[..]
+    } else {
+        bytes
+    };
+    let (profile, info) = prepare(input, &opts).map_err(error::or(error::INVALID))?;
     state.save(PROFILE, &profile)?;
     Ok(info)
 }
@@ -246,9 +270,9 @@ mod tests {
             reuse: false,
             mixed_port: 17897,
             warp_mode: WarpMode::Off,
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(target_os = "macos")]
             apps: vec![],
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(target_os = "macos")]
             trial_seconds: None,
         };
         let (out, info) =

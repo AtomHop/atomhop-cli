@@ -9,7 +9,7 @@ export RUSTFLAGS="--remap-path-prefix=$PWD=/src/atomhop --remap-path-prefix=$CAR
 export MACOSX_DEPLOYMENT_TARGET=13.0 SOURCE_DATE_EPOCH=1798675200
 # Strip local and debug symbols before Apple ld computes LC_UUID. Cargo's
 # post-link strip alone can leave a path-dependent UUID and code signature.
-export ZERO_AR_DATE=1
+export ZERO_AR_DATE=1 CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none
 cargo rustc --locked --bin atomhop --target "$target" --release -- \
   -C link-arg=-Wl,-reproducible,-S,-x
 temp=$(mktemp -d)

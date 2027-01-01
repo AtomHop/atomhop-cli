@@ -38,9 +38,9 @@ pub struct Capture {
     pub scope: Option<String>,
     pub uids: Vec<u32>,
     pub cgroups: Vec<String>,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
     pub applications: Vec<String>,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
     pub trial_seconds: Option<u16>,
 }
 
@@ -56,7 +56,7 @@ fn valid_subtree(path: &str) -> bool {
 
 impl Capture {
     pub fn transparent(&self) -> bool {
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(target_os = "macos")]
         return !self.applications.is_empty();
         #[cfg(target_os = "linux")]
         {
@@ -133,9 +133,9 @@ impl Capture {
                         c.cgroups.push(path.into());
                     }
                 }
-                Some("macos" | "windows") => {
-                    #[cfg(any(target_os = "macos", windows))]
-                    if m["platform"].as_str() == Some(std::env::consts::OS) {
+                Some("macos") => {
+                    #[cfg(target_os = "macos")]
+                    {
                         ensure!(
                             node::allowed(
                                 m.as_mapping().context("capture.include")?,
@@ -147,14 +147,14 @@ impl Capture {
                         c.applications.push(name.to_owned());
                     }
                 }
-                _ => bail!("unknown capture platform"),
+                _ => bail!("unknown capture platform (expected linux or macos)"),
             }
         }
         c.uids.sort_unstable();
         c.uids.dedup();
         c.cgroups.sort();
         c.cgroups.dedup();
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(target_os = "macos")]
         {
             crate::capture::validate_targets(&c.applications)?;
             c.applications.sort_unstable();
@@ -181,7 +181,8 @@ impl Capture {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
-#[derive(clap::ValueEnum)]
+#[derive(serde::Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum WarpMode {
     Off,
     Auto,
@@ -219,7 +220,6 @@ impl Config {
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         // A FIFO passed accidentally during reload must not stall the routing loop.
-        #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
         let file = options.open(path).context("cannot open config")?;
         ensure!(file.metadata()?.is_file(), "expected a regular config file");
@@ -433,7 +433,7 @@ impl Config {
                 "rules must end in MATCH"
             );
         }
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(target_os = "macos")]
         ensure!(
             !capture.transparent() || port >= 1024,
             "capture needs an unprivileged mixed port"

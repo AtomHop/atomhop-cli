@@ -104,6 +104,14 @@ def suite(source, root):
                 {"mode": "explicit", "scope": "/sys/fs/cgroup/client"},
                 {"mode": "explicit", "unknown": True}]:
         check({**base, "atomhop": {"capture": cap}})
+    # An unsupported selector must invalidate the whole local capture policy,
+    # even if a valid selector for this host appears first.
+    local = ({"platform": "linux", "uid": 19001} if sys.platform == "linux"
+             else {"platform": "macos", "process": "org.example.agent"})
+    other = {"platform": "windows", "process": "example.exe"}
+    for targets in [[other], [local, other], [other, local]]:
+        cap = dict(mode="transparent", include=targets)
+        check({**base, "atomhop": {"capture": cap}}, 2, b"unknown capture platform")
     if sys.platform == "linux":
         scope = "/sys/fs/cgroup/test.service"
         for item in [{"uid": "19001", "cgroup": scope}, {"uid": None, "cgroup": scope},

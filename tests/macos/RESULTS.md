@@ -10,4 +10,4 @@ Since alpha.4, the CLI has omitted the experimental system extension. The histor
 | Import | Incoming listener, TUN, routing and capture settings were ignored. Invalid data preserved the earlier private profile. A live instance refused replacement. |
 | Existing network | The guard compared four network client processes, listening ports, DNS, proxies, extensions and default routes. No system capture was activated. |
 
-The upstream parser does not activate an extension. The test process does not intercept traffic. A live system approval and an end-to-end selected application test remain outstanding. See the [Mac test guard](../../docs/macos.md#test-guard). Windows has only a static compile check.
+The upstream parser does not activate an extension. The test process does not intercept traffic. A live system approval and an end-to-end selected application test remain outstanding. See the [Mac test guard](../../docs/macos.md#test-guard).

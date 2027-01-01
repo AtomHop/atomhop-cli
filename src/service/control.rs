@@ -3,6 +3,14 @@ use super::{
 };
 use crate::error;
 use serde::{Deserialize, Serialize};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
+
+pub(super) type Connection = UnixStream;
 const SCHEMA: u8 = 1;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -13,22 +21,6 @@ struct Request {
     client: String,
     command: Command,
 }
-#[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-#[cfg(unix)]
-use tokio::net::{UnixListener, UnixStream};
-#[cfg(unix)]
-pub(super) type Connection = UnixStream;
-#[cfg(windows)]
-pub(super) type Connection = tokio::net::windows::named_pipe::NamedPipeServer;
-#[cfg(windows)]
-use crate::windows::Listener;
-#[cfg(unix)]
-type Listener = UnixListener;
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    time::timeout,
-};
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
@@ -45,12 +37,7 @@ pub struct Task {
     pub reply: oneshot::Sender<Result<()>>,
 }
 
-#[cfg(windows)]
-pub fn bind(state: &State) -> Result<Listener> {
-    Listener::bind(state)
-}
-#[cfg(unix)]
-pub fn bind(state: &State) -> Result<Listener> {
+pub fn bind(state: &State) -> Result<UnixListener> {
     let path = state.path("control.sock");
     if let Ok(m) = std::fs::symlink_metadata(&path) {
         ensure!(m.file_type().is_socket(), "unsafe control path");
@@ -83,7 +70,6 @@ async fn client(
     tx: mpsc::Sender<Task>,
     stop: watch::Sender<bool>,
 ) -> Result<()> {
-    #[cfg(unix)]
     ensure!(
         socket.peer_cred()?.uid() == unsafe { libc::geteuid() },
         "unauthorized control peer"
@@ -109,28 +95,31 @@ async fn client(
             let _ = stop.send(true);
             return Ok(());
         }
-        _ => {
-            let (reply, rx) = oneshot::channel();
-            let slot = tx.try_reserve().context("controller busy")?;
-            {
-                // Queue order and publication order must agree even when
-                // two client threads submit commands concurrently.
-                let _gate = app.view.write().unwrap();
-                let epoch = app.epoch.fetch_add(1, Relaxed) + 1;
-                slot.send(Task {
-                    command,
-                    epoch,
-                    reply,
-                });
-            }
-            match rx.await? {
-                Ok(()) => app.status(),
-                Err(e) => json!({"error":e.to_string(),"code":error::classify(&e)}),
-            }
-        }
+        _ => match dispatch(&app, &tx, command).await {
+            Ok(()) => app.status(),
+            Err(e) => json!({"error":e.to_string(),"code":error::classify(&e)}),
+        },
     };
     write(&mut socket, &data).await?;
     Ok(())
+}
+
+/// Linearize requests from the CLI socket and the native application alike.
+pub(super) async fn dispatch(app: &App, tx: &mpsc::Sender<Task>, command: Command) -> Result<()> {
+    let (reply, rx) = oneshot::channel();
+    let slot = tx.try_reserve().context("controller busy")?;
+    {
+        // Queue order and publication order must agree even when
+        // two client threads submit commands concurrently.
+        let _gate = app.view.write().unwrap();
+        let epoch = app.epoch.fetch_add(1, Relaxed) + 1;
+        slot.send(Task {
+            command,
+            epoch,
+            reply,
+        });
+    }
+    rx.await?
 }
 
 pub(super) async fn finish(app: &App, result: &Result<()>) {
@@ -144,13 +133,11 @@ pub(super) async fn finish(app: &App, result: &Result<()>) {
     }
 }
 pub async fn listen(
-    listener: Listener,
+    listener: UnixListener,
     app: Arc<App>,
     tx: mpsc::Sender<Task>,
     stop: watch::Sender<bool>,
 ) {
-    #[cfg(windows)]
-    let mut listener = listener;
     let permits = Arc::new(tokio::sync::Semaphore::new(32));
     loop {
         let Ok((socket, _)) = listener.accept().await else {
@@ -167,13 +154,9 @@ pub async fn listen(
     }
 }
 pub async fn send(state: &State, command: Command) -> Result<Value> {
-    #[cfg(windows)]
-    let mut socket = crate::windows::connect(state).await?;
-    #[cfg(unix)]
     let mut socket = UnixStream::connect(state.path("control.sock"))
         .await
         .context("AtomHop is not running")?;
-    #[cfg(unix)]
     ensure!(
         socket.peer_cred()?.uid() == unsafe { libc::geteuid() },
         "wrong daemon user"

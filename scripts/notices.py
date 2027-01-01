@@ -11,14 +11,18 @@ LINUX = "x86_64-unknown-linux-musl"
 MAC = "aarch64-apple-darwin"
 
 
-def collect(destination, target):
+def collect(destination, target, core):
     system = "Linux" if target == LINUX else "macOS"
-    metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target]))
+    args = ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target]
+    if core:
+        args.append("--no-default-features")
+    metadata = json.loads(subprocess.check_output(args))
     packages = sorted(metadata["packages"], key=lambda p: (p["name"], p["version"], p["source"] or ""))
+    if core:
+        assert all(p["name"] != "clap" for p in packages)
     destination.mkdir(mode=0o755, parents=True, exist_ok=True)
     lines = [f"# {system} dependency notices", "",
-             "This inventory includes build dependencies and the CLI. Cargo.lock pins sources and checksums.",
+             "This inventory includes the shared engine and build dependencies. Cargo.lock pins sources and checksums.",
              "Crates offering multiple licenses retain their original license expressions. Bundled license",
              "texts are grouped by package in licenses/. The test-only external server is excluded.", "",
              "| Package | Version | Source | License |", "|---|---|---|---|"]
@@ -76,5 +80,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
     parser.add_argument("--target", choices=[LINUX, MAC], default=LINUX)
+    parser.add_argument("--core", action="store_true")
     args = parser.parse_args()
-    collect(args.directory, args.target)
+    collect(args.directory, args.target, args.core)

@@ -1,4 +1,4 @@
-//! On desktop systems AtomHop is a supervisor and a loopback SOCKS server.
+//! On macOS, AtomHop is a supervisor and a loopback SOCKS server.
 //! Only the separately installed official client touches OS network settings.
 use crate::{config::Capture, service::App};
 use anyhow::{Context, Result, bail, ensure};
@@ -17,11 +17,7 @@ use tokio::{
 
 #[path = "profile.rs"]
 mod profile;
-#[cfg(target_os = "macos")]
 #[path = "provider_mac.rs"]
-mod provider;
-#[cfg(windows)]
-#[path = "provider_windows.rs"]
 mod provider;
 #[path = "supervisor.rs"]
 mod supervisor;
@@ -139,10 +135,8 @@ async fn lease(
         "--nocapture",
         "--test-threads=1",
     ]);
-    #[cfg(all(unix, not(test)))]
+    #[cfg(not(test))]
     command.process_group(0);
-    #[cfg(windows)]
-    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
     let mut worker = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -203,7 +197,7 @@ pub fn supervise() -> ExitCode {
     ExitCode::FAILURE
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 #[test]
 #[ignore = "child of a guarded provider fixture"]
 fn supervisor_fixture() {

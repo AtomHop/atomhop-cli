@@ -1,5 +1,4 @@
 //! The provider receives a loopback port and exact user selections only.
-//! macOS and Windows use incompatible, case-sensitive JSON schemas.
 use super::{Capture, Result};
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
@@ -36,8 +35,7 @@ pub fn validate_targets(targets: &[String]) -> Result<()> {
                     && part
                         .bytes()
                         .all(|v| v.is_ascii_alphanumeric() || b"-_".contains(&v)))
-                && !id.starts_with('-')
-                && (!cfg!(windows) || lower.ends_with(".exe")),
+                && !id.starts_with('-'),
             "expected one exact application identifier or executable name"
         );
         ensure!(
@@ -106,26 +104,16 @@ impl Plan {
                 ("SSH", "*", "22", "TCP", false),
                 ("AtomHop", "*", "*", "BOTH", true),
             ] {
-                #[cfg(target_os = "macos")]
                 rules.push(
                     json!({"name":label,"processNames":app,"targetHosts":hosts,"targetPorts":ports,
                     "protocol":proto,"action":if proxy {"atomhop"} else {"DIRECT"},"enabled":true}),
                 );
-                #[cfg(windows)]
-                rules.push(json!({"Name":label,"ProcessName":app,"TargetHosts":hosts,"TargetPorts":ports,"TargetDomains":"*",
-                    "Protocol":proto,"Action":if proxy {"PROXY"} else {"DIRECT"},"IsEnabled":true,
-                    "LocalhostViaProxy":false,"ProxyConfigId":if proxy {1} else {0}}));
             }
         }
-        #[cfg(target_os = "macos")]
         let doc = json!({"name":"AtomHop","trafficLoggingEnabled":false,"dnsEnabled":false,
             "closeToMenuBar":false,"runAtStartup":false,"defaultProxyId":"atomhop",
             "proxyConfigs":[{"id":"atomhop","name":"AtomHop","type":"socks5","host":"127.0.0.1","port":self.port,"sendDomain":false}],
             "proxyRules":rules});
-        #[cfg(windows)]
-        let doc = json!({"Name":"AtomHop","IsTrafficLoggingEnabled":false,"NextProxyConfigId":2,"DefaultProxyConfigId":1,
-            "ProxyConfigs":[{"Id":1,"Name":"AtomHop","Type":"SOCKS5","Host":"127.0.0.1","Port":self.port.to_string(),"SendDomainToProxy":false}],
-            "ProxyRules":rules});
         Ok(doc)
     }
 }

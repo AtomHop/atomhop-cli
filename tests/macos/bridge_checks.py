@@ -18,7 +18,7 @@ def offline(cli, cfg, conf, root, run):
     app = {"platform": "macos", "process": "org.example.agent"}
     for rules in [[{"platform": "macos", "signing-id": "org.example.agent"}],
                   [{**app, "team-id": "ABCDEFGHIJ"}], [app, {**app, "process": "org.example.Agent"}],
-                  [{"platform": "linux", "uid": 19001}], [{"platform": "windows", "process": "a.exe"}]]:
+                  [{"platform": "linux", "uid": 19001}]]:
         conf["atomhop"]["capture"]["include"] = rules
         cfg.write_text(json.dumps(conf))
         run(cli, "check", "-c", cfg, expected=2)

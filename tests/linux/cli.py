@@ -226,7 +226,9 @@ def test(folder, source, isolated, unused_port):
     home.mkdir(mode=0o700)
     if auth:
         os.chown(home, uid, uid)
-    env = dict(PATH="/usr/bin:/bin", HOME=str(home), ATOMHOP_STATE_DIR=str(home / "state"))
+    # The packaged Linux CLI must work without any helper in PATH.
+    search = str(home / "no-helpers") if sys.platform == "linux" else "/usr/bin:/bin"
+    env = dict(PATH=search, HOME=str(home), ATOMHOP_STATE_DIR=str(home / "state"))
     identity = home / "state/warp-device.json"
     if isolated:
         refusal(exe, env, identity, auth)
@@ -251,7 +253,12 @@ def test(folder, source, isolated, unused_port):
     config.write_text(json.dumps(conf))
     config.chmod(0o644)
     call("check", "-c", config)
-    call("doctor", "-c", config)
+    doctor = call("doctor", "-c", config)
+    if sys.platform == "linux":
+        assert b"capture=explicit backend=linux-cgroup-v2 bpf=embedded preflight=ok" in doctor
+        assert b"bridge-profile" not in call("--help")
+        options = call("import", "--help")
+        assert b"--app" not in options and b"--trial-seconds" not in options
     if isolated:
         transparent = folder / "transparent.yaml"
         cap = {"mode": "transparent", "include": [{"platform": "linux", "uid": 19001}]}

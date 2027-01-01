@@ -111,4 +111,4 @@ These tests covered Linux x86-64 and Apple Silicon. Linux used an isolated netwo
 - See the [Linux test guide](testing.md). The `full` suite covers identity reuse, regular and local MASQUE paths, transparent routing, network changes, slow nodes and recovery.
 - See the [Mac test guide](macos.md#measure-the-mixed-listener-and-routing-policy). Use `perf` for loopback forwarding, `bench5` for short requests, `routing` for slow nodes and concurrent commands, and `faultwarp` for timed local ingress changes.
 
-These measurements do not predict speeds on public WARP, carrier networks or individual nodes. The Swift tests used simulated local application flows. No Network Extension was installed, authorized or activated on the daily-use Mac. Windows was outside this test run.
+These measurements do not predict speeds on public WARP, carrier networks or individual nodes. The Swift tests used simulated local application flows. No Network Extension was installed, authorized or activated on the daily-use Mac.

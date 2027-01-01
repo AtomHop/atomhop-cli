@@ -1,24 +1,6 @@
-mod error;
-mod selection;
-
-#[cfg_attr(any(target_os = "macos", windows), path = "capture/external.rs")]
-mod capture;
-mod inbound;
-mod probe;
-mod protocol;
-mod service;
-
-mod config;
-mod target;
-
-mod datagram;
-
-mod tls;
-
-mod state;
-mod warp;
-#[cfg(windows)]
-mod windows;
+#[cfg(target_os = "macos")]
+use atomhop_core::capture;
+use atomhop_core::{config, error, probe, protocol, selection, service, state, warp};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -59,7 +41,7 @@ enum Command {
         events: bool,
     },
     /// Print the external provider's temporary profile without starting it.
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
     BridgeProfile,
     /// Diagnose one path without changing the running selector.
     Probe {
@@ -99,7 +81,7 @@ enum WarpCommand {
 }
 
 fn main() -> std::process::ExitCode {
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--bridge-supervisor")) {
         return capture::supervise();
     }
@@ -253,7 +235,7 @@ async fn run(args: Cli) -> anyhow::Result<()> {
             let cfg = config::Config::parse(&dir.read_profile()?)?;
             println!("{}", config::import::summary(&cfg));
         }
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(target_os = "macos")]
         Some(Command::BridgeProfile) => {
             let c = config::Config::read(&args.config)?;
             println!("{}", capture::profile(&c.capture, c.port)?);

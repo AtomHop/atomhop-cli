@@ -1,19 +1,40 @@
 # AtomHop CLI quick start
 
-The CLI runs on Linux x86-64 and Apple Silicon. Linux uses native UID and cgroup hooks. Routing selected Mac apps requires the official ProxyBridge CLI. For a graphical interface, install [AtomHop Desktop](https://github.com/AtomHop/atomhop-desktop). Read the [Mac safety notes](macos.md) before using AtomHop alongside an existing network client.
+The CLI runs on Linux x86-64 and Apple Silicon. Linux uses embedded eBPF on cgroup v2, with UID or cgroup selectors. It has no ProxyBridge dependency. Routing selected Mac apps requires the official ProxyBridge CLI. For a graphical interface, install [AtomHop Desktop](https://github.com/AtomHop/atomhop-desktop). Read the [Mac safety notes](macos.md) before using AtomHop alongside an existing network client.
+
+## Download and verify
+
+Download the archive matching your machine and its `.sha256` file from [CLI Releases](https://github.com/AtomHop/atomhop-cli/releases/tag/v0.1.0-alpha.6). In the directory containing both files, run the block for your platform. Stop if verification fails.
+
+**Linux x86-64**
+
+```sh
+archive=atomhop-v0.1.0-alpha.6-linux-x86_64.tar.gz
+sha256sum -c "$archive.sha256" && tar -xzf "$archive" && cd "${archive%.tar.gz}"
+```
+
+**Apple Silicon, macOS 13 or later**
+
+```sh
+archive=atomhop-v0.1.0-alpha.6-macos-arm64.tar.gz
+shasum -a 256 -c "$archive.sha256" && tar -xzf "$archive" && cd "${archive%.tar.gz}"
+```
+
+The Mac preview is ad hoc signed and lacks Apple notarization. macOS may block it. Keep system protections enabled. The [Mac guide](macos.md) includes local build instructions.
 
 ## Import a subscription or a node list
 
+Run the executable in place. Replace `./nodes.yaml` with the path to your own file.
+
 ```sh
-brew install atomhop/tap/atomhop
-atomhop import < ./nodes.yaml
-atomhop profile
-atomhop run
+./atomhop import < ./nodes.yaml
+./atomhop profile
+./atomhop run
 ```
 
-To import a subscription, put one HTTPS URL in a private file with mode `0600`, then run `atomhop import --url-stdin < "$HOME/.private-subscription-url"`. AtomHop keeps valid nodes and ignores routing rules, app selectors and WARP settings from the subscription. It listens on `127.0.0.1:17897` by default. Choose another port with `--mixed-port` at import time. Downloads are limited to 4 MiB and redirects are refused. If import fails, your previous profile remains in place. Stop the instance before updating it.
+To import a subscription, put one HTTPS URL in a private file with mode `0600`, then run `./atomhop import --url-stdin < "$HOME/.private-subscription-url"`. AtomHop keeps valid nodes and ignores routing rules, app selectors and WARP settings from the subscription. It listens on `127.0.0.1:17897` by default. Choose another port with `--mixed-port` at import time. Downloads are limited to 4 MiB and redirects are refused. If import fails, your previous profile remains in place. Stop the instance before updating it.
 
-On Mac, `atomhop import --reuse --app org.example.agent --trial-seconds 30` reuses your nodes and selects a single app for a time-limited trial. Check for conflicting proxy software first. If you depend on an existing connection, use the explicit proxy. To remove app routing, stop AtomHop and run `atomhop import --reuse`.
+On Mac, `./atomhop import --reuse --app org.example.agent --trial-seconds 30` reuses your nodes and selects a single app for a time-limited trial. Check for conflicting proxy software first. If you depend on an existing connection, use the explicit proxy. To remove app routing, stop AtomHop and run `./atomhop import --reuse`.
 
 ## Try one node with a local configuration
 

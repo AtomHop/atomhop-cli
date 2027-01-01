@@ -16,6 +16,7 @@ jobs:
       CARGO_TERM_COLOR: never
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       RUSTUP_TOOLCHAIN: "1.90.0"
+      CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: none
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,8 +30,11 @@ jobs:
         run: |
           python3 -I scripts/check-language.py
           cargo fmt --all -- --check
-          rustfmt --edition 2024 --check src/capture/external.rs src/windows.rs
+          rustfmt --edition 2024 --check src/capture/external.rs
           cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --no-default-features --lib -- -D warnings
+      - name: Linkable engine without the command line
+        run: bash scripts/build-core.sh "$RUNNER_TEMP/atomhop-core"
       - name: Build the independent profile parser
         run: bash scripts/build-profile-check.sh dist/parser
       - name: Build an ad-hoc signed local test package
@@ -48,7 +52,7 @@ jobs:
           test_bin=$(cargo test --locked --release --no-run --message-format=json |
             python3 -c 'import json,sys
           items = (json.loads(line) for line in sys.stdin)
-          binary, = [t["executable"] for t in items if t.get("executable") and t["target"]["name"] == "atomhop" and t["profile"]["test"]]
+          binary, = [t["executable"] for t in items if t.get("executable") and t["target"]["name"] == "atomhop_core" and t["profile"]["test"]]
           print(binary)')
           python3 tests/macos/guard.py watchdog
           python3 tests/macos/guard.py cli --cli dist/atomhop-*/atomhop --test "$test_bin" --parser dist/parser/profile-check

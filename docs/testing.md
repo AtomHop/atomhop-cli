@@ -18,7 +18,7 @@ export RUSTFLAGS="--remap-path-prefix=$PWD=/src/atomhop --remap-path-prefix=$CAR
 test_bin=$(cargo test --locked --release --no-run --message-format=json |
   python3 -c 'import json,sys
 items = (json.loads(line) for line in sys.stdin)
-print(next(t["executable"] for t in items if t.get("executable") and t["target"]["name"] == "atomhop" and t["profile"]["test"]))')
+print(next(t["executable"] for t in items if t.get("executable") and t["target"]["name"] == "atomhop_core" and t["profile"]["test"]))')
 cli="$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/atomhop"
 sha256sum "$cli" "$test_bin"
 ```

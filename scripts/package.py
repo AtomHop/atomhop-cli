@@ -36,7 +36,7 @@ def make(tree, executable, destination, platform="linux-x86_64"):
         shutil.copyfile("packaging/install.sh", tree / "install.sh")
     for file in ["LICENSE", "README.md", "Cargo.lock", "examples/basic.yaml",
                  "examples/linux.yaml", "examples/five-nodes.yaml", "docs/linux.md", "docs/compatibility.md",
-                 "docs/testing.md", "docs/validation.md", "docs/macos.md", "docs/windows.md", "docs/quickstart.md",
+                 "docs/testing.md", "docs/validation.md", "docs/macos.md", "docs/quickstart.md",
                  "docs/performance.md", "tests/macos/RESULTS.md",
                  "tests/benchmarks/mixed.csv", "tests/benchmarks/protocols.csv",
                  "tests/benchmarks/summary.py"]:

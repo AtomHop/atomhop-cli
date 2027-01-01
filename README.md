@@ -6,21 +6,21 @@ A native, TUN-free network layer for AI agents.
 
 AtomHop routes network connections from a local HTTP CONNECT or SOCKS5 client. On Linux, it can also route TCP and UDP from selected UIDs or cgroups, including applications that ignore proxy environment variables. The CLI runs in the foreground. The same executable controls the running instance.
 
-**v0.1.0-alpha.5 preview for Apple Silicon and Linux x86-64.** Download the [CLI archives](https://github.com/AtomHop/atomhop-cli/releases/tag/v0.1.0-alpha.5) or use the [Homebrew tap](https://github.com/AtomHop/homebrew-tap). The [macOS application](https://github.com/AtomHop/atomhop-desktop) includes the CLI.
+**v0.1.0-alpha.6 preview for Linux x86-64 and Apple Silicon.** Get the [standalone CLI and checksums](https://github.com/AtomHop/atomhop-cli/releases/tag/v0.1.0-alpha.6) and follow the [download instructions](docs/quickstart.md#download-and-verify). For a graphical interface, install [AtomHop Desktop](https://github.com/AtomHop/atomhop-desktop) on macOS. Both use the same Rust engine.
 
 | Use | Runtime |
 |---|---|
 | Loopback HTTP CONNECT and SOCKS5 | AtomHop only |
-| Linux UID or cgroup interception | AtomHop with Linux cgroup v2 socket hooks |
+| Linux UID or cgroup interception | AtomHop with embedded eBPF programs on cgroup v2 socket hooks |
 | Selected Mac applications | AtomHop and the official [ProxyBridge CLI](https://proxybridge.interceptsuite.com/docs/macos-cli/) |
-| Windows applications | External CLI integration in source, pending Windows validation. No Windows binary is published. |
 
-The five protocol clients, WARP, selection logic and Linux hooks run in Rust. AtomHop ships no Apple system extension, Windows interception driver or ProxyBridge binary. The last [routing and performance measurements](docs/performance.md) are from alpha.3.
+The five protocol clients, WARP, selection logic and Linux hooks run in Rust. Linux runs without ProxyBridge. On macOS the official provider is needed only for selected app routing. The last [routing and performance measurements](docs/performance.md) are from alpha.3.
+
+From the extracted archive, point the first command at your private node list.
 
 ```sh
-brew install atomhop/tap/atomhop
-atomhop import < ./nodes.yaml
-atomhop run
+./atomhop import < ./nodes.yaml
+./atomhop run
 ```
 
 `import` reads inline `proxies` from stdin and builds an independent local profile on port 17897. It ignores source rules, proxy groups, WARP settings and application selectors. Use `atomhop import --url-stdin < "$HOME/.private-subscription-url"` for a private file holding one HTTPS URL. Redirects and input over 4 MiB are refused. Keep the URL file private. Failed imports leave the saved profile in place. `atomhop profile` lists names without credentials. `atomhop run` uses the saved profile. The following example uses a complete local configuration instead.
@@ -74,7 +74,7 @@ The acceptance flag also works on the foreground command. In auto mode a running
 - VLESS with TLS or REALITY and optional Vision, Hysteria 2, AnyTLS, Trojan and VMess AEAD. See the [compatibility table](docs/compatibility.md) for combination limits.
 - One managed select group, ordered rules and a last verified route. Read the [Linux guide](docs/linux.md) for timing, status fields, DNS behavior and operational boundaries.
 - Linux cgroup v2 socket hooks with process-owned links. The service creates no TUN, routing table or global proxy setting.
-- A supervised external provider session for selected applications. See [Apple Silicon](docs/macos.md) and [Windows](docs/windows.md) for platform requirements, safety limits and receipt semantics.
+- A supervised external provider session for selected applications. See [Apple Silicon](docs/macos.md) for platform requirements, safety limits and receipt semantics.
 - A test-only independent reference server supplied by the tester, isolated TLS sites and HTTP/2 and HTTP/3 MASQUE fixtures. See [testing](docs/testing.md) and the [validation record](docs/validation.md) in the source tree.
 
 ## Build
@@ -87,3 +87,7 @@ bash scripts/build-linux.sh
 ```
 
 The archive under `dist/` includes the executable, sample configurations, documentation, dependency notices and checksums. The corresponding source is licensed under [MIT](LICENSE).
+
+## Shared engine
+
+The CLI is a client of the `atomhop_core` Rust library in [src/lib.rs](https://github.com/AtomHop/atomhop-cli/blob/v0.1.0-alpha.6/src/lib.rs). The native Mac app links that library at build time, with the CLI feature disabled. It owns an in-process session and receives snapshots without a control socket. Only macOS app routing starts a watchdog and the separate official provider. See the [native host interface](https://github.com/AtomHop/atomhop-cli/blob/v0.1.0-alpha.6/include/AtomHop.h) and [build instructions](docs/macos.md#native-host).

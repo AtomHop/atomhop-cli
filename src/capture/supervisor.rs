@@ -12,8 +12,6 @@ use std::{
 
 pub(super) struct Session {
     pub child: Child,
-    #[cfg(windows)]
-    pub _file: provider::Temporary,
 }
 
 enum Event {

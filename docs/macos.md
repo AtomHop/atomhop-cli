@@ -1,21 +1,20 @@
 # AtomHop on Apple Silicon
 
-The standalone CLI requires macOS 13 or later. Explicit HTTP CONNECT and SOCKS5 clients need no extra software. The [desktop app](https://github.com/AtomHop/atomhop-desktop) runs the CLI as a private child and has its own profile. It never has to own a Network Extension entitlement.
+The standalone CLI requires macOS 13 or later. Explicit HTTP CONNECT and SOCKS5 clients need no extra software. The [desktop app](https://github.com/AtomHop/atomhop-desktop) links the shared Rust library and keeps a separate profile.
 
 ## Routing selected applications
 
-Use a machine without another active network manager. The standalone CLI supports this setup.
+Use a machine without another active network manager. [Download and verify the CLI](quickstart.md#download-and-verify) first. From the extracted directory, run the following commands.
 
 ```sh
-brew install atomhop/tap/atomhop
 brew install --cask proxybridge
-atomhop import --app org.example.agent --trial-seconds 30 < ./nodes.yaml
-atomhop run
+./atomhop import --app org.example.agent --trial-seconds 30 < ./nodes.yaml
+./atomhop run
 ```
 
 Replace the example ID with the exact bundle identifier or executable name. The [official macOS CLI](https://proxybridge.interceptsuite.com/docs/macos-cli/) must be installed in `/Applications/ProxyBridge.app`. The preflight checks the app signature and 4.x version, starting at 4.3. Close the provider GUI before using AtomHop. Apple may ask you to approve ProxyBridge's system extension and network configuration. AtomHop cannot grant that approval. A previous installation outside Homebrew can conflict with a cask install. Never use a forced replacement to fix that conflict.
 
-In another terminal run `atomhop status --json`. For an indefinite session, stop the trial, re-import with the same application and omit `--trial-seconds`. To return to explicit mode stop the session and run `atomhop import --reuse` without application selectors. Each import replaces the previous local settings. Preserve any desired port, WARP mode and application list explicitly.
+In another terminal run `atomhop status --json`. For an indefinite session, stop the trial, re-import with the same application and omit `--trial-seconds`. To return to explicit mode stop the session and run `./atomhop import --reuse` without application selectors. Each import replaces the previous local settings. Preserve any desired port, WARP mode and application list explicitly.
 
 For full configurations, add these fields to an existing [node configuration](../examples/basic.yaml).
 
@@ -39,7 +38,7 @@ atomhop:
 
 ## Build and signature
 
-`bash scripts/build-macos.sh` makes an ad-hoc signed, standalone CLI for local testing. The official ProxyBridge client and its extension keep the provider's signatures. They are not redistributed. The AtomHop build is not Developer ID signed or notarized. See the [tap](https://github.com/AtomHop/homebrew-tap) for the macOS distribution choices.
+`bash scripts/build-macos.sh` makes an ad-hoc signed, standalone CLI for local testing. The official ProxyBridge client and its extension keep the provider's signatures. They are not redistributed. The AtomHop build is not Developer ID signed or notarized. The [Homebrew tap](https://github.com/AtomHop/homebrew-tap) distributes AtomHop Desktop.
 
 ## Test guard
 
@@ -76,3 +75,9 @@ python3 tests/macos/guard.py faultwarp --cli "$cli" --test "$test_bin" --referen
 Run `bash scripts/build-profile-check.sh dist/parser` and add `--parser dist/parser/profile-check` to the guarded `cli` command. The script checks the SHA-256 of three Swift source files from [upstream 4.3.0](https://github.com/InterceptSuite/ProxyBridge/tree/v4.3.0_Macos/MacOS/ProxyBridge/ProxyBridge) and compiles just the profile parser and its helpers. The `bridge` scenario exercises an inert CLI double in the Rust test binary. The production binary has no path override. Neither test starts an installed network client.
 
 On a dedicated Mac, validate Apple approval, a selected application's new TCP and UDP connections, a separate process going direct, cancellation during setup, trial expiry and the resulting system settings before making a live-capture claim.
+
+## Native host
+
+Build the Apple Silicon static library with Rust 1.90.0 and `bash scripts/build-core.sh /path/to/new/output`. The output contains a C header, the archive, its version and dependency notices. The command disables the CLI feature. It builds no command-line executable.
+
+The Mac host keeps one session handle and reads snapshots on a worker. Stopping a handle affects only that session. Read through the final cleanup result before releasing the handle. The native host never opens the CLI control socket, reads terminal input or takes over CLI signal handling. For selected apps only, its executable handles `--bridge-supervisor` before starting AppKit. This independent watchdog owns the official provider and can request cleanup if the app exits unexpectedly.

@@ -33,6 +33,6 @@ jobs:
           verify_artifact linux.yml linux-x86_64-test "atomhop-$TAG-linux-x86_64.tar.gz"
           verify_artifact macos.yml macos-arm64-cli "atomhop-$TAG-macos-arm64.tar.gz"
           gh release create "$TAG" --verify-tag --prerelease --title "AtomHop CLI $TAG" \
-            --notes "Native Linux x86-64 and Apple Silicon CLI preview. Linux capture uses cgroup v2. macOS application routing uses the separately installed official ProxyBridge CLI and requires Apple approval. See the README for test coverage and platform limits." \
+            --notes "Standalone CLI for Linux x86-64 and Apple Silicon. Linux uses embedded eBPF on cgroup v2 for UID or cgroup routing. Only selected-app routing on macOS needs the official ProxyBridge CLI and system approval. The Mac preview is ad hoc signed and has no Apple notarization. See the quick start for installation and checksums." \
             "artifacts/atomhop-$TAG-linux-x86_64.tar.gz" "artifacts/atomhop-$TAG-linux-x86_64.tar.gz.sha256" \
             "artifacts/atomhop-$TAG-macos-arm64.tar.gz" "artifacts/atomhop-$TAG-macos-arm64.tar.gz.sha256"

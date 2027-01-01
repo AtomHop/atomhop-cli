@@ -114,6 +114,6 @@ Two earlier HTTP/2 runs stopped at the SOCKS5 CONNECT response during REALITY an
 
 ## Release gates
 
-The local Linux instance created a single new WARP identity in an earlier development build. Later verification reused the same owner-only receipt. A fresh enrollment on every final release artifact is still outstanding. The Apple Silicon preview has no transparent Network Extension, Developer ID signature or notarization. Windows was outside the test run. Cross-platform signed packages, driver and extension installation, clean-device enrollment and real WARP acceptance on the desktop platforms remain open. No release tag or production rollout accompanies this record.
+The local Linux instance created a single new WARP identity in an earlier development build. Later verification reused the same owner-only receipt. A fresh enrollment on every final release artifact is still outstanding. The Apple Silicon preview has no transparent Network Extension, Developer ID signature or notarization. Mac signing, provider approval, clean-device enrollment and real WARP acceptance on macOS remain open. No release tag or production rollout accompanies this record.
 
 [Linux test guide](../docs/testing.md) · [Mac test guard](../docs/macos.md) · [Compatibility](../docs/compatibility.md)
