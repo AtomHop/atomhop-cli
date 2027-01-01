@@ -82,10 +82,17 @@ async fn client(
         return Ok(());
     }
     let command = request.command;
-    let stopping = matches!(command, Command::Stop);
     let data = match command {
         Command::Status => app.status(),
-        Command::Stop => json!({"service":"stopping"}),
+        Command::Stop => {
+            // A released instance lock is not proof the OS configuration
+            // was removed. Hold the command until capture.drain acknowledges.
+            let mut waiting = app.stop_receipts.lock().unwrap();
+            ensure!(waiting.len() < 32, "too many pending stops");
+            waiting.push(socket);
+            let _ = stop.send(true);
+            return Ok(());
+        }
         _ => {
             let (reply, rx) = oneshot::channel();
             let slot = tx.try_reserve().context("controller busy")?;
@@ -102,10 +109,18 @@ async fn client(
         }
     };
     write(&mut socket, &data).await?;
-    if stopping {
-        let _ = stop.send(true);
-    }
     Ok(())
+}
+
+pub(super) async fn finish(app: &App, result: &Result<()>) {
+    let pending = std::mem::take(&mut *app.stop_receipts.lock().unwrap());
+    let receipt = match result {
+        Ok(()) => json!({"service":"stopped"}),
+        Err(e) => json!({"error":e.to_string(),"code":error::classify(e)}),
+    };
+    for client in pending {
+        let _ = timeout(Duration::from_millis(250), write(client, &receipt)).await;
+    }
 }
 pub async fn listen(
     listener: UnixListener,
@@ -156,7 +171,14 @@ pub async fn send(state: &State, command: Command) -> Result<Value> {
         return Err(error::message(code, s));
     }
     if stopping {
-        timeout(Duration::from_secs(8), async {
+        ensure!(
+            value["service"] == "stopped",
+            "missing service stop receipt"
+        );
+        // The signed macOS host acknowledges stop only after removing its
+        // exact preference. Allow time for that asynchronous OS operation.
+        let budget = if cfg!(target_os = "macos") { 16 } else { 8 };
+        timeout(Duration::from_secs(budget), async {
             loop {
                 if state.lock("instance.lock").is_ok() {
                     return;

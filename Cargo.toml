@@ -1,11 +1,16 @@
 [package]
 name = "atomhop"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 description = "A native, TUN-free network layer for AI agents"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
 publish = false
+
+[features]
+# Enables the Apple host inside the app's main executable. The standalone
+# preview and non-Apple builds do not link the privileged Apple frameworks.
+macos-capture = []
 
 [dependencies]
 anyhow = "1"

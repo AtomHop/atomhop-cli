@@ -43,6 +43,12 @@ enum Command {
     Version,
     Check,
     Doctor,
+    /// Manage only AtomHop's signed macOS system extension.
+    #[cfg(target_os = "macos")]
+    Macos {
+        #[arg(value_enum)]
+        action: capture::Action,
+    },
     /// Diagnose one path without changing the running selector.
     Probe {
         node: String,
@@ -80,8 +86,23 @@ enum WarpCommand {
     Verify,
 }
 
+fn main() -> std::process::ExitCode {
+    #[cfg(all(target_os = "macos", feature = "macos-capture"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--capture-host")) {
+        // SystemExtensions dispatches delegate callbacks on the main queue.
+        // Enter the linked Apple host before starting a Rust executor.
+        unsafe extern "C" {
+            fn atomhop_capture_host() -> !;
+        }
+        // SAFETY: the feature links Host.swift, whose C entry point accepts
+        // no parameters and terminates the process after dispatchMain.
+        unsafe { atomhop_capture_host() }
+    }
+    cli_main()
+}
+
 #[tokio::main]
-async fn main() -> std::process::ExitCode {
+async fn cli_main() -> std::process::ExitCode {
     match run(Cli::parse()).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
@@ -217,7 +238,9 @@ async fn run(args: Cli) -> anyhow::Result<()> {
                     .map_err(error::or(error::UNAVAILABLE))?;
             }
         }
-        Some(Command::Doctor) => service::doctor(&config::Config::read(&args.config)?)?,
+        Some(Command::Doctor) => service::doctor(&config::Config::read(&args.config)?).await?,
+        #[cfg(target_os = "macos")]
+        Some(Command::Macos { action }) => capture::manage(action).await?,
         None => {
             let dir = location(args.state_dir, true)?;
             service::serve(

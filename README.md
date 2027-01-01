@@ -2,11 +2,11 @@
 
 A native, TUN-free network layer for AI agents.
 
-[中文快速上手](docs/quickstart.zh-CN.md) · [Linux operations](docs/linux.md) · [macOS preview](docs/macos.md) · [Compatibility](docs/compatibility.md) · [Validation](docs/validation.md)
+[中文快速上手](docs/quickstart.zh-CN.md) · [Linux operations](docs/linux.md) · [macOS preview](docs/macos.md) · [Compatibility](docs/compatibility.md) · [Linux results](docs/validation.md) · [Mac results](tests/macos/RESULTS.md)
 
 AtomHop routes network connections from a local HTTP CONNECT or SOCKS5 client. On Linux, it can also route TCP and UDP from selected UIDs or cgroups, including applications that ignore proxy environment variables. The CLI runs in the foreground. The same executable controls the running instance.
 
-**v0.1.0-alpha.1 preview for Linux x86-64 and macOS arm64.** The source implements the protocols, selection logic, Linux socket hooks and WARP client in Rust. It does not launch another proxy engine. The macOS build supports explicit loopback clients. It has no Network Extension. Windows support, desktop transparent capture and a signed cross-platform release are pending.
+**v0.1.0-alpha.2 development preview for Linux x86-64 and macOS arm64.** The protocol stack, selection logic, Linux socket hooks and WARP client run in Rust. The standalone Mac archive supports explicit loopback clients. An optional [macOS capture package](docs/macos.md) builds a Swift host into the Rust executable and includes a separate Apple Network Extension. Live activation and capture still need a signed test on a clean Mac. No signed installer or Windows release is available.
 
 ## Start on Linux or macOS
 
@@ -57,6 +57,7 @@ The acceptance flag also works on the foreground command. In auto mode a running
 - VLESS with TLS or REALITY and optional Vision, Hysteria 2, AnyTLS, Trojan and VMess AEAD. See the [compatibility table](docs/compatibility.md) for combination limits.
 - One managed select group, ordered rules and a last verified route. Read the [Linux guide](docs/linux.md) for timing, status fields, DNS behavior and operational boundaries.
 - Linux cgroup v2 socket hooks with process-owned links. The service creates no TUN, routing table or global proxy setting.
+- A macOS 15+ system extension for selected signed applications. It checks the source UID and code identity, passes TCP and UDP to the Rust core and withdraws on lease expiry. Its install and trial commands are documented in the [macOS guide](docs/macos.md).
 - A test-only independent reference server supplied by the tester, isolated TLS sites and HTTP/2 and HTTP/3 MASQUE fixtures. See [testing](docs/testing.md) and the [validation record](docs/validation.md) in the source tree.
 
 ## Build

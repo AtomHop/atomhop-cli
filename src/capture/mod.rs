@@ -23,7 +23,9 @@ use tokio::{
 mod bpf;
 mod program;
 
-pub const BACKEND: &str = "linux-cgroup-v2";
+pub fn backend(_: &Capture) -> &'static str {
+    "linux-cgroup-v2"
+}
 pub const FEATURES: &str = "bpf=embedded";
 const CG: &str = "/sys/fs/cgroup";
 const UDP_SLOTS: usize = 8;
@@ -145,10 +147,17 @@ impl Controller {
     pub fn detach(&mut self) {
         drop(self.hooks.take());
     }
-    pub async fn drain(&mut self) {
+    pub fn is_system(&self) -> bool {
+        self.hooks.is_some()
+    }
+    pub async fn monitor(&mut self) -> Result<()> {
+        std::future::pending().await
+    }
+    pub async fn drain(&mut self) -> Result<()> {
         for task in self.workers.drain(..) {
             let _ = task.await;
         }
+        Ok(())
     }
     pub async fn attach(&mut self, app: Arc<App>, stop: watch::Receiver<bool>) -> Result<()> {
         let Some(hooks) = &self.hooks else {

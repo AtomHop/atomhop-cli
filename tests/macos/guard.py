@@ -27,6 +27,18 @@ def baseline(pids):
     stable = [l.strip() for l in route.splitlines() if l.strip().startswith(
         (b"interface:", b"gateway:", b"destination:"))]
     parts = [proxy, b"\n".join(stable)]
+    if pids:
+        # Keep all data in memory. A resolver change or provider replacement
+        # also aborts this lab, even if the local TCP listener is unchanged.
+        dns = read(["/usr/sbin/scutil", "--dns"])
+        parts.append(b"\n".join(row.strip() for row in dns.splitlines()
+                               if row.strip().startswith((b"nameserver[", b"domain ", b"search domain["))))
+        entries = read(["/usr/bin/systemextensionsctl", "list"])
+        parts.append(b"\n".join(sorted(line for line in entries.splitlines()
+                                      if any(v in line.lower() for v in (b"atomhop", b"dihomo", b"proxybridge")))))
+        route6 = read(["/sbin/route", "-n", "get", "-inet6", "default"], empty_ok=True)
+        parts.append(b"\n".join(row.strip() for row in route6.splitlines()
+                               if row.strip().startswith((b"interface:", b"gateway:", b"destination:"))))
     for pid in pids:
         parts.append(read(["/bin/ps", "-p", str(pid), "-o", "pid=,lstart="]))
         lines = read(["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid),
@@ -133,6 +145,10 @@ def interrupted(_signum, _frame):
 
 
 def run(args, root):
+    if args.mode != "signed":
+        for program in [args.cli, args.test, args.reference, args.flow]:
+            if program and Path("/Applications") in program.resolve().parents:
+                raise ValueError("use local fixtures, never an installed application in offline modes")
     original = baseline(args.watch_pid)
     env = {"PATH": os.environ["PATH"], "HOME": str(root), "TMPDIR": str(root),
            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1",
@@ -147,6 +163,19 @@ def run(args, root):
         cmd = [sys.executable, "-c", "import sys,subprocess;subprocess.run([sys.executable,'-c',"
                + repr(inner) + "])"]
         deadline = 2.5
+    elif args.mode == "units":
+        if not args.test or not args.test.is_file():
+            raise ValueError("provide the Swift test peer")
+        cmd = [sys.executable, str(Path(__file__).resolve().with_name("reaper.py")), str(args.test.resolve())]
+        deadline = args.timeout
+    elif args.mode == "signed":
+        if not args.trial_clients or not args.reference or args.timeout < 105:
+            raise ValueError("signed mode needs dedicated probe/control binaries, a reference server and >=105 s")
+        clients = args.trial_clients.resolve()
+        cmd = [sys.executable, str(Path(__file__).resolve().with_name("live.py")),
+               str(clients / "probe"), str(clients / "control"), str(args.reference.resolve())]
+        env["ATOMHOP_SIGNED_TRIAL"] = "1"
+        deadline = args.timeout
     else:
         for value in (args.cli, args.test):
             if not value or not value.is_file():
@@ -156,6 +185,8 @@ def run(args, root):
         cmd = [sys.executable, str(Path(__file__).resolve().with_name("verify.py")),
                args.mode, str(args.cli.resolve()), str(args.test.resolve()),
                str(args.reference.resolve()) if args.reference else "-", str(args.count)]
+        if args.flow:
+            cmd.append(str(args.flow.resolve()))
         deadline = args.timeout
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, interrupted)
@@ -224,10 +255,13 @@ if __name__ == "__main__":
     if sys.platform != "darwin" or os.geteuid() == 0 or not __debug__:
         raise SystemExit("requires unprivileged macOS with Python assertions enabled")
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=["watchdog", "cli", "ordinary", "h2", "h3"])
+    p.add_argument("mode", choices=["watchdog", "cli", "ordinary", "h2", "h3", "units",
+                                   "flow", "flow-h2", "flow-h3", "rollback", "signed"])
     p.add_argument("--watch-pid", type=int, action="append", default=[])
     p.add_argument("--cli", type=Path)
     p.add_argument("--test", type=Path)
+    p.add_argument("--flow", type=Path)
+    p.add_argument("--trial-clients", type=Path)
     p.add_argument("--reference", type=Path)
     p.add_argument("--count", type=int, default=100)
     p.add_argument("--timeout", type=int, default=90)

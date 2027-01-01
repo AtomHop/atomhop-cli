@@ -1,6 +1,6 @@
 # AtomHop CLI 快速上手
 
-Linux x86-64 与 Apple Silicon 两个预览包都可以解压后运行 `atomhop`。Linux 另有可选的安装脚本。Mac 仅提供显式入口，请先阅读 [macOS 隔离说明](macos.md)。代理协议、选路、WARP 和 Linux 透明接管都在同一个 Rust 进程内运行。无需安装其他代理程序。
+Linux x86-64 与 Apple Silicon 的单文件预览包均可解压运行。Mac 的单文件版提供回环 HTTP 和 SOCKS5 入口。macOS 15 及以上另有一个包含原生系统扩展的安装包构建方案，真实签名和系统接管仍待验收。请先阅读 [macOS 隔离与安装说明](macos.md)。协议、选路和 WARP 在 Rust 核心中运行，无需安装其他代理程序。
 
 ## 先试一个节点
 

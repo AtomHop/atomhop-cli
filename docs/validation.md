@@ -1,5 +1,7 @@
 # Linux validation record
 
+See [Apple Silicon validation](../tests/macos/RESULTS.md) for the separate v0.1.0-alpha.2 macOS tests and the remaining signed acceptance steps.
+
 The unsigned v0.1.0-alpha.1 preview targets Linux x86-64. Keep this evidence separate from the cross-platform release decision. This document omits all server addresses, device identifiers, real configurations and host-specific operational logs.
 
 ## Artifacts

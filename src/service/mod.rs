@@ -95,6 +95,7 @@ pub struct App {
     view: RwLock<View>,
     stats: Counts,
     tickets: Mutex<HashMap<SocketAddr, Ticket>>,
+    stop_receipts: Mutex<Vec<tokio::net::UnixStream>>,
     state: State,
     file: PathBuf,
     epoch: AtomicU64,
@@ -126,6 +127,14 @@ impl App {
         self.tickets.lock().unwrap().remove(&key)
     }
     pub fn route(&self, target: &Target, ticket: Option<Ticket>) -> Result<Route> {
+        self.route_named(target, ticket, None)
+    }
+    pub fn route_named(
+        &self,
+        target: &Target,
+        ticket: Option<Ticket>,
+        hostname: Option<&str>,
+    ) -> Result<Route> {
         let view = self.view.read().unwrap();
         if let Some(t) = ticket {
             ensure!(target == &t.target, "probe target mismatch");
@@ -147,7 +156,7 @@ impl App {
             });
         }
         let gateway = &view.gateway;
-        let path = match gateway.cfg.decide(target) {
+        let path = match gateway.cfg.decide_named(target, hostname) {
             Decision::Direct => None,
             Decision::Group if view.active.is_some() => view.active,
             Decision::Fixed(index) if view.active.is_some_and(|p| p.index == index) => view.active,
@@ -234,7 +243,7 @@ impl App {
             "warp":{"state":v.warp_status,
                 "identity_ready":matches!(v.warp_status, "identity_ready" | "tunnel_ready" | "tunnel_retry" | "data_retry"),
                 "healthy_candidates":v.warp_candidates,"in_use":warp_active},
-            "capture":{"backend":crate::capture::BACKEND,"requested":c.capture.transparent(),"attached":v.captured,"targets":c.capture,
+            "capture":{"backend":crate::capture::backend(&c.capture),"requested":c.capture.transparent(),"attached":v.captured,"targets":c.capture,
                 "verified":v.captured&&s.transparent_verified.load(Relaxed)==v.serial,"tun":false},
             "connections":{"explicit":s.explicit.load(Relaxed),"transparent":s.transparent.load(Relaxed),
                 "udp":s.udp.load(Relaxed),"direct":s.direct.load(Relaxed),"rejected":s.reject.load(Relaxed)}
@@ -312,9 +321,12 @@ pub async fn serve(
     let _guard = state.lock("instance.lock")?;
     let cfg = Config::read(&file)?;
     cfg.report_skipped();
+    #[cfg(target_os = "macos")]
+    let mut capture = crate::capture::Controller::prepare(&cfg.capture).await?;
     let listener = TcpListener::bind((inbound::LOCAL, cfg.port))
         .await
         .context("mixed listener unavailable")?;
+    #[cfg(not(target_os = "macos"))]
     let mut capture = crate::capture::Controller::prepare(&cfg.capture).await?;
     let warp_mode = cfg.warp;
     let consent = warp_mode != WarpMode::Off && warp::enroll::confirm(&state, consent);
@@ -355,6 +367,7 @@ pub async fn serve(
         view: RwLock::new(view),
         stats: Counts::default(),
         tickets: Default::default(),
+        stop_receipts: Default::default(),
         state,
         file,
         epoch: AtomicU64::new(1),
@@ -375,26 +388,40 @@ pub async fn serve(
     let service = tokio::spawn(inbound::serve(listener, app.clone(), shutdown.clone()));
     let controller = tokio::spawn(control::listen(listen, app.clone(), tx, stop.clone()));
     let background = tokio::spawn(driver::run(app.clone(), rx, consent));
-    capture.attach(app.clone(), shutdown.clone()).await?;
-    let active = app.current().gateway.cfg.capture.transparent();
-    app.view.write().unwrap().captured = active;
     let mut done = shutdown;
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        _=done.changed()=>{},
-        _=term.recv()=>{},
-        _=tokio::signal::ctrl_c()=>{},
+    // Run teardown even on rejected permissions, partial startup or host loss.
+    let result: Result<()> = async {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            ready=capture.attach(app.clone(), done.clone())=>ready?,
+            _=done.changed()=>return Ok(()),
+            _=term.recv()=>return Ok(()),
+            _=tokio::signal::ctrl_c()=>return Ok(()),
+        }
+        let active = app.current().gateway.cfg.capture.transparent();
+        app.view.write().unwrap().captured = active && capture.is_system();
+        tokio::select! {
+            biased;
+            _=done.changed()=>Ok(()),
+            _=term.recv()=>Ok(()),
+            _=tokio::signal::ctrl_c()=>Ok(()),
+            result=capture.monitor()=>result,
+        }
     }
+    .await;
+    app.view.write().unwrap().captured = false;
     capture.detach();
     let _ = stop.send(true);
     background.abort();
     controller.abort();
-    let _ = tokio::join!(service, capture.drain());
+    let (_, cleanup) = tokio::join!(service, capture.drain());
     let _ = std::fs::remove_file(app.state.path("control.sock"));
-    Ok(())
+    control::finish(&app, &cleanup).await;
+    cleanup?;
+    result
 }
 
-pub fn doctor(c: &Config) -> Result<()> {
+pub async fn doctor(c: &Config) -> Result<()> {
     println!(
         "atomhop {} platform={} arch={} tun=false",
         env!("CARGO_PKG_VERSION"),
@@ -407,6 +434,9 @@ pub fn doctor(c: &Config) -> Result<()> {
         c.port,
         c.nodes.len()
     );
+    #[cfg(target_os = "macos")]
+    crate::capture::doctor(&c.capture).await?;
+    #[cfg(not(target_os = "macos"))]
     crate::capture::doctor(&c.capture)?;
     println!(
         "capture={} backend={} {} requested_permissions=ok",
@@ -415,7 +445,7 @@ pub fn doctor(c: &Config) -> Result<()> {
         } else {
             "explicit"
         },
-        crate::capture::BACKEND,
+        crate::capture::backend(&c.capture),
         crate::capture::FEATURES
     );
     if !open {
@@ -454,7 +484,14 @@ async fn isolated_daemon() {
         assert_eq!(c.warp, WarpMode::Off);
         assert!(c.nodes.iter().all(|n| n.addr.host == "127.0.0.1"));
     }
-    serve(file, state, false, transport).await.unwrap();
+    let result = serve(file, state, false, transport).await;
+    #[cfg(target_os = "macos")]
+    if let Ok(expected) = std::env::var("ATOMHOP_FLOW_FAILURE") {
+        let err = result.expect_err("fixture must reject capture");
+        assert_eq!(error::classify(&err), expected.parse::<u8>().unwrap());
+        return;
+    }
+    result.unwrap();
 }
 #[cfg(test)]
 fn ensure_isolated() {

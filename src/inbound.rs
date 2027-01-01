@@ -133,7 +133,7 @@ async fn accept(mut client: TcpStream, app: Arc<App>) -> Result<()> {
     }
 }
 
-async fn relay(
+pub(crate) async fn relay(
     mut client: TcpStream,
     mut remote: BoxIo,
     route: Route,
@@ -180,9 +180,19 @@ impl UdpSessions {
         }
     }
     pub fn send(&mut self, source: SocketAddr, target: Target, cookie: u64, data: Bytes) {
+        self.send_named(source, target, cookie, data, None)
+    }
+    pub fn send_named(
+        &mut self,
+        source: SocketAddr,
+        target: Target,
+        cookie: u64,
+        data: Bytes,
+        hostname: Option<&str>,
+    ) {
         self.sessions
             .retain(|_, s| !s.send.is_closed() && s.last.elapsed() < Duration::from_secs(90));
-        let Ok(route) = self.app.route(&target, None) else {
+        let Ok(route) = self.app.route_named(&target, None, hostname) else {
             return;
         };
         let key = (source, target.clone(), cookie, route.serial);
