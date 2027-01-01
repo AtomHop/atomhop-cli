@@ -1,6 +1,6 @@
 # AtomHop CLI v0.1.0-alpha.1 test results
 
-Read the [alpha.3 routing and performance report](../docs/performance.zh-CN.md) for the previous preview.
+Read the [alpha.3 routing and performance report](../docs/performance.md) for an earlier preview.
 
 See [macOS provider results](macos/RESULTS.md) for profile and supervisor checks. The results on this page cover alpha.1 only.
 

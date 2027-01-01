@@ -63,7 +63,7 @@ def suite(source, root):
     for name in ["", " name", "trailing ", "a,b", "\n", "auto", "REJECT",
                  "https://node.test/" + secret, "A"*181]:
         check({"proxies": [{**node, "name": name}]})
-    check({"proxies": [{**node, "name": "云端 A"}]}, 0)
+    check({"proxies": [{**node, "name": "Cloud \u2601 A"}]}, 0)
     check({"proxies": [node, dict(node)]})
     check({"proxies": [{**node, "password": "a"*4096}]}, 0)
     check({"proxies": [{**node, "password": "a"*4097}]})

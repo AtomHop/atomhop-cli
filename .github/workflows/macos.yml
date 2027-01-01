@@ -9,7 +9,7 @@ permissions:
   contents: read
 jobs:
   explicit:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 35
     env:
       CARGO_BUILD_TARGET: aarch64-apple-darwin
@@ -27,6 +27,7 @@ jobs:
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
       - name: Check source
         run: |
+          python3 -I scripts/check-language.py
           cargo fmt --all -- --check
           rustfmt --edition 2024 --check src/capture/external.rs src/windows.rs
           cargo clippy --locked --all-targets -- -D warnings

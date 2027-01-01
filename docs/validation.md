@@ -1,6 +1,6 @@
 # Linux validation record
 
-See the [alpha.3 performance and route validation](performance.zh-CN.md) for the previous preview.
+See the [alpha.3 performance and route validation](performance.md) for an earlier preview.
 
 See [Apple Silicon validation](../tests/macos/RESULTS.md) for external provider checks and hardware validation limits.
 

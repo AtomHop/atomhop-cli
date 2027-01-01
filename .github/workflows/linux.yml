@@ -26,6 +26,7 @@ jobs:
           rustup toolchain install 1.90.0 --profile minimal --component rustfmt --component clippy --target "$CARGO_BUILD_TARGET"
       - name: Check source
         run: |
+          python3 -I scripts/check-language.py
           cargo fmt --all -- --check
           rustfmt --edition 2021 --check crates/h3-compat/src/lib.rs
           cargo clippy --locked --all-targets -- -D warnings

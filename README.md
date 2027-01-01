@@ -2,11 +2,11 @@
 
 A native, TUN-free network layer for AI agents.
 
-[中文快速上手](docs/quickstart.zh-CN.md) · [Linux operations](docs/linux.md) · [macOS preview](docs/macos.md) · [Compatibility](docs/compatibility.md) · [Linux results](docs/validation.md) · [Mac results](tests/macos/RESULTS.md)
+[Quick start](docs/quickstart.md) · [Linux operations](docs/linux.md) · [macOS preview](docs/macos.md) · [Compatibility](docs/compatibility.md) · [Linux results](docs/validation.md) · [Mac results](tests/macos/RESULTS.md)
 
 AtomHop routes network connections from a local HTTP CONNECT or SOCKS5 client. On Linux, it can also route TCP and UDP from selected UIDs or cgroups, including applications that ignore proxy environment variables. The CLI runs in the foreground. The same executable controls the running instance.
 
-**v0.1.0-alpha.4 preview for Apple Silicon and Linux x86-64.** Download the [CLI archives](https://github.com/AtomHop/atomhop-cli/releases/tag/v0.1.0-alpha.4) or use the [Homebrew tap](https://github.com/AtomHop/homebrew-tap). The [macOS application](https://github.com/AtomHop/atomhop-desktop) includes the CLI.
+**v0.1.0-alpha.5 preview for Apple Silicon and Linux x86-64.** Download the [CLI archives](https://github.com/AtomHop/atomhop-cli/releases/tag/v0.1.0-alpha.5) or use the [Homebrew tap](https://github.com/AtomHop/homebrew-tap). The [macOS application](https://github.com/AtomHop/atomhop-desktop) includes the CLI.
 
 | Use | Runtime |
 |---|---|
@@ -15,7 +15,7 @@ AtomHop routes network connections from a local HTTP CONNECT or SOCKS5 client. O
 | Selected Mac applications | AtomHop and the official [ProxyBridge CLI](https://proxybridge.interceptsuite.com/docs/macos-cli/) |
 | Windows applications | External CLI integration in source, pending Windows validation. No Windows binary is published. |
 
-The five protocol clients, WARP, selection logic and Linux hooks run in Rust. AtomHop ships no Apple system extension, Windows interception driver or ProxyBridge binary. The last [routing and performance measurements](docs/performance.zh-CN.md) are from alpha.3.
+The five protocol clients, WARP, selection logic and Linux hooks run in Rust. AtomHop ships no Apple system extension, Windows interception driver or ProxyBridge binary. The last [routing and performance measurements](docs/performance.md) are from alpha.3.
 
 ```sh
 brew install atomhop/tap/atomhop

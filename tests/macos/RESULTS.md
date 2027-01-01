@@ -1,6 +1,6 @@
 # Apple Silicon provider validation
 
-The alpha.4 CLI no longer ships the experimental system extension. The historical [alpha.3 performance report](../../docs/performance.zh-CN.md) records the earlier implementation.
+Since alpha.4, the CLI has omitted the experimental system extension. The historical [alpha.3 performance report](../../docs/performance.md) records the earlier implementation.
 
 | Check | Result |
 |---|---|
