@@ -630,7 +630,10 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!((changed.changed, changed.added, changed.skip_cert_verify), (1, 1, 0));
+        assert_eq!(
+            (changed.changed, changed.added, changed.skip_cert_verify),
+            (1, 1, 0)
+        );
     }
 
     #[test]

@@ -225,9 +225,13 @@ mod tests {
         );
 
         assert!(
-            handshake(server_cfg.clone(), node_config(None, false), "selfsigned.test")
-                .await
-                .is_err()
+            handshake(
+                server_cfg.clone(),
+                node_config(None, false),
+                "selfsigned.test"
+            )
+            .await
+            .is_err()
         );
         assert!(
             handshake(server_cfg.clone(), node_config(None, true), "other.test")
@@ -235,14 +239,22 @@ mod tests {
                 .is_ok()
         );
         assert!(
-            handshake(server_cfg.clone(), node_config(Some(pin), true), "other.test")
-                .await
-                .is_ok()
+            handshake(
+                server_cfg.clone(),
+                node_config(Some(pin), true),
+                "other.test"
+            )
+            .await
+            .is_ok()
         );
         assert!(
-            handshake(server_cfg, node_config(Some([0; 32]), true), "selfsigned.test")
-                .await
-                .is_err()
+            handshake(
+                server_cfg,
+                node_config(Some([0; 32]), true),
+                "selfsigned.test"
+            )
+            .await
+            .is_err()
         );
     }
 }
