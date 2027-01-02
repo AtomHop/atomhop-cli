@@ -2,6 +2,7 @@ mod credentials;
 pub mod import;
 pub(crate) mod node;
 pub mod overwrite;
+pub(crate) mod tuning;
 use crate::target::Target;
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
@@ -14,6 +15,16 @@ use std::{collections::HashSet, io::Read, path::Path};
 pub struct Skipped {
     pub index: usize,
     pub field: String,
+}
+impl Skipped {
+    pub(crate) fn summary(items: &[Self]) -> String {
+        items
+            .iter()
+            .take(12)
+            .map(|w| format!("{} {}", w.index, w.field))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Decision {
@@ -313,12 +324,7 @@ impl Config {
         ensure!(
             !nodes.is_empty(),
             "no valid nodes ({})",
-            skipped
-                .iter()
-                .take(12)
-                .map(|w| format!("{} {}", w.index, w.field))
-                .collect::<Vec<_>>()
-                .join(", ")
+            Skipped::summary(&skipped)
         );
         let options = &doc["atomhop"];
         check_keys(options, &["selection", "capture", "warp"], "atomhop")?;

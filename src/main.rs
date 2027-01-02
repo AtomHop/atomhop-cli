@@ -19,7 +19,7 @@ struct Cli {
     config: std::path::PathBuf,
     #[arg(long, global = true)]
     state_dir: Option<std::path::PathBuf>,
-    /// Apply a local YAML rules prefix to check, run or normal startup. Reload rereads this file.
+    /// Apply local rules and node DNS to check, probe, run or startup. Reload rereads this file.
     #[arg(long, global = true)]
     overwrite: Option<std::path::PathBuf>,
     #[command(subcommand)]
@@ -115,12 +115,12 @@ async fn run(args: Cli) -> anyhow::Result<()> {
     if args.overwrite.is_some()
         && !matches!(
             &args.command,
-            None | Some(Command::Check | Command::Run { .. })
+            None | Some(Command::Check | Command::Probe { .. } | Command::Run { .. })
         )
     {
         return Err(error::message(
             error::INVALID,
-            "Use --overwrite with check, run or startup",
+            "Use --overwrite with check, probe, run or startup",
         ));
     }
     match args.command {
@@ -141,13 +141,20 @@ async fn run(args: Cli) -> anyhow::Result<()> {
                     prefix.len(),
                     prefix.ignored.len()
                 );
+                println!("node_dns={}", prefix.dns_len());
             }
             c.report_skipped();
             for node in c.nodes {
                 println!("node={} protocol={}", node.index, node.kind.label());
                 if node.client_hello.is_some() {
                     eprintln!(
-                        "node={} client-fingerprint is a compatibility hint, TLS uses the native REALITY transport",
+                        "node={} client-fingerprint is a compatibility hint, using native TLS",
+                        node.index
+                    );
+                }
+                if node.ignored_skip_verify {
+                    eprintln!(
+                        "node={} skip-cert-verify ignored, a trusted server certificate is required",
                         node.index
                     );
                 }
@@ -182,12 +189,19 @@ async fn run(args: Cli) -> anyhow::Result<()> {
             let device = if warp {
                 let dir = location(args.state_dir, false)?;
                 warp::enroll::load(&dir)?
+            } else if cfg.warp == config::WarpMode::Auto {
+                // A DNS-only fallback can reuse an enrolled identity. Probes
+                // must never create a device or require state for plain DNS.
+                location(args.state_dir, false)
+                    .ok()
+                    .and_then(|dir| warp::enroll::load(&dir).ok().flatten())
             } else {
                 None
             };
             let mut warp_client = protocol::Warp::new(device);
             warp_client.transport = args.warp_transport;
-            let g = protocol::Gateway::new(cfg.into(), warp_client.into());
+            let prefix = config::overwrite::Overwrite::read(args.overwrite.as_deref())?;
+            let g = service::probe_gateway(cfg.into(), warp_client.into(), prefix.into()).await?;
             if warp {
                 let now = std::time::Instant::now();
                 let stack = g

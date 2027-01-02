@@ -118,6 +118,31 @@ pub async fn udp(g: &Gateway, path: Path) -> Result<()> {
     );
     Ok(())
 }
+// Only report fixed labels. The underlying errors may include private hostnames.
+pub(crate) fn failure_label(e: &anyhow::Error) -> &'static str {
+    match e.to_string().as_str() {
+        "name resolution failed" | "no address for requested family" => "node_dns",
+        "node TCP unavailable" => "tcp_unavailable",
+        "node UDP unavailable" => "udp_unavailable",
+        "node TLS" => match e
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io| io.get_ref())
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        {
+            Some(rustls::Error::InvalidCertificate(_)) => "node_certificate",
+            _ => "node_tls",
+        },
+        "target TLS" => "target_tls",
+        "target expected HTTP 204" => "status_not_204",
+        "REALITY peer or handshake rejected" => "reality_peer",
+        "Hysteria authentication rejected" => "hysteria_auth",
+        "Hysteria QUIC node certificate" => "node_certificate",
+        "Hysteria QUIC transport failure" => "quic_transport",
+        "WebSocket upgrade failed" => "websocket_upgrade",
+        _ => "path_failure",
+    }
+}
+
 pub async fn diagnostic(g: &Gateway, path: Path, budget: u64, datagrams: bool) -> Result<()> {
     let n = &g.cfg.nodes[path.index];
     if path.warp {
@@ -161,13 +186,7 @@ pub async fn diagnostic(g: &Gateway, path: Path, budget: u64, datagrams: bool) -
         match result {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                let label = match e.to_string().as_str() {
-                    "target TLS" => "target_tls",
-                    "target expected HTTP 204" => "status_not_204",
-                    "REALITY peer or handshake rejected" => "reality_peer",
-                    "Hysteria authentication rejected" => "hysteria_auth",
-                    _ => "path_failure",
-                };
+                let label = failure_label(&e);
                 eprintln!("node={} error={label}", n.index);
                 failed = true
             }

@@ -195,7 +195,8 @@ def hopping_fixture(conf):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.bind(("127.0.0.1", port))
         front.append(sock)
-    node.update(ports="38185-38186", **{"hop-interval": 5})
+    del node["port"]
+    node.update(ports="38185-38186", up="50 Mbps", down=50, **{"hop-interval": "1-5", "udp-mtu": 1100})
 
     def output():
         last = None
@@ -345,6 +346,16 @@ def stock_checks():
         assert "kind=udp status=ok" in result.stdout, name
         assert tcp_arrivals.get(name, 0) > tcp and dns_arrivals.get(port, 0) > udp
         assert calls.get(name, 0) == 0, "untrusted application TLS was accepted"
+        if name in ("anytls", "hysteria2"):
+            untrusted = dict(node)
+            del untrusted["fingerprint"]
+            untrusted["skip-cert-verify"] = True
+            check = work / "untrusted-peer.yaml"
+            check.write_text(json.dumps({"proxies": [untrusted]}))
+            count = tcp_arrivals.get(name, 0)
+            failure = cli("probe", "-c", check, name, check=False)
+            assert failure.returncode == 5 and "error=node_certificate" in failure.stderr, name
+            assert tcp_arrivals.get(name, 0) == count, name
         for key in ("uuid", "password", "obfs-password"):
             assert node.get(key, "absent-key") not in result.stdout + result.stderr
         print("stock transport", name, "TCP reached, untrusted site rejected, DNS verified", flush=True)

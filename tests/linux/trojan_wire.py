@@ -56,12 +56,30 @@ def check(exe, work):
         listener.bind(("127.0.0.1", 0))
         listener.listen(2)
         listener.settimeout(5)
-        config.write_text(json.dumps({
-            "proxies": [{"name": "test", "type": "trojan", "server": "127.0.0.1",
-                         "port": listener.getsockname()[1], "sni": "fixture.test",
-                         "password": credential, "fingerprint": pin, "udp": True}]}))
+        peer = {"name": "test", "type": "trojan", "server": "127.0.0.1",
+                "port": listener.getsockname()[1], "sni": "fixture.test",
+                "password": credential, "client-fingerprint": "chrome",
+                "skip-cert-verify": True, "udp": True}
+
+        def probe(node, *args):
+            config.write_text(json.dumps({"proxies": [node]}))
+            result = subprocess.run([exe, "probe", "-c", config, "test", *args],
+                                    env={"PATH": "/usr/bin:/bin", "HOME": str(work)},
+                                    text=True, capture_output=True, timeout=9)
+            assert credential not in result.stdout + result.stderr
+            return result
 
         def server():
+            # A client hint can never authenticate a peer. Without the
+            # fixture's trusted pin no Trojan credentials may be sent.
+            for _ in range(2):
+                s, _ = listener.accept()
+                s.settimeout(3)
+                try:
+                    with ctx.wrap_socket(s, server_side=True):
+                        raise AssertionError("untrusted node handshake completed")
+                except ssl.SSLError:
+                    seen.append("rejected")
             for expected in [1, 3]:
                 s, addr = listener.accept()
                 s.settimeout(3)
@@ -91,12 +109,12 @@ def check(exe, work):
 
         thread = threading.Thread(target=server, daemon=True)
         thread.start()
-        output = subprocess.run([exe, "probe", "-c", config, "test", "--udp"],
-                                env={"PATH": "/usr/bin:/bin", "HOME": str(work)},
-                                text=True, capture_output=True, timeout=9)
+        for node in (peer, dict(peer, fingerprint="00" * 32)):
+            output = probe(node)
+            assert output.returncode == 5 and "error=node_certificate" in output.stderr
+        output = probe(dict(peer, fingerprint=pin), "--udp")
         thread.join(timeout=5)
-        assert credential not in output.stdout + output.stderr
-        assert not thread.is_alive() and seen == [1, 3]
+        assert not thread.is_alive() and seen == ["rejected", "rejected", 1, 3]
         assert output.returncode == 5 and "error=target_tls" in output.stderr
         assert "kind=udp status=ok" in output.stdout
     print("independent Trojan TLS, command framing, UDP DNS and rejection of bad upstream TLS passed")

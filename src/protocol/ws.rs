@@ -16,7 +16,18 @@ pub async fn wrap(raw: BoxIo, node: &Node) -> Result<BoxIo> {
     }
     let (stream, _) = tokio_tungstenite::client_async(request, raw)
         .await
-        .map_err(|_| anyhow::anyhow!("WebSocket upgrade failed"))?;
+        .map_err(|e| {
+            if crate::probe::diagnostic_enabled()
+                && let tokio_tungstenite::tungstenite::Error::Http(response) = e
+            {
+                eprintln!(
+                    "probe stage=websocket index={} http={}",
+                    node.index,
+                    response.status().as_u16()
+                );
+            }
+            anyhow::anyhow!("WebSocket upgrade failed")
+        })?;
     let (mut tx, mut rx) = stream.split();
     Ok(bridge(move |mut input, mut output| async move {
         let up = async move {

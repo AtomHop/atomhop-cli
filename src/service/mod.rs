@@ -88,7 +88,48 @@ struct View {
     online: bool,
     captured: bool,
 }
+
+fn configured(
+    cfg: Arc<Config>,
+    warp: Arc<Warp>,
+    policy: Arc<Overwrite>,
+    #[cfg(target_os = "macos")] cisco: cisco::Live,
+) -> Gateway {
+    let mut gateway = Gateway::new(cfg, warp);
+    #[cfg(target_os = "macos")]
+    gateway.dns.configure(
+        policy,
+        Arc::new(move |t| cisco.read().unwrap().decision(t, None).is_none()),
+    );
+    #[cfg(not(target_os = "macos"))]
+    gateway.dns.configure(policy, Arc::new(|_| true));
+    gateway
+}
+pub async fn probe_gateway(
+    cfg: Arc<Config>,
+    warp: Arc<Warp>,
+    policy: Arc<Overwrite>,
+) -> Result<Gateway> {
+    #[cfg(target_os = "macos")]
+    let cisco = cisco::start(cfg.nodes.iter().any(|n| n.addr.ip().is_none())).await?;
+    Ok(configured(
+        cfg,
+        warp,
+        policy,
+        #[cfg(target_os = "macos")]
+        cisco,
+    ))
+}
 impl View {
+    fn fresh_gateway(&self, cfg: Arc<Config>) -> Arc<Gateway> {
+        Arc::new(configured(
+            cfg,
+            self.gateway.warp.clone(),
+            self.overwrite.clone(),
+            #[cfg(target_os = "macos")]
+            self.cisco.clone(),
+        ))
+    }
     fn exception(&self, target: &Target, hint: Option<&Target>) -> Option<Decision> {
         #[cfg(target_os = "macos")]
         if let Some(d) = self.cisco.read().unwrap().decision(target, hint) {
@@ -609,13 +650,26 @@ async fn run(
     let mut client = Warp::new(cached);
     client.transport = transport;
     let client = Arc::new(client);
-    let gateway = Arc::new(Gateway::new(cfg.into(), client.clone()));
+    #[cfg(target_os = "macos")]
+    let cisco = cisco::start(
+        cfg.capture.transparent()
+            || overwrite_file.is_some()
+            || cfg.nodes.iter().any(|n| n.addr.ip().is_none()),
+    )
+    .await?;
+    let gateway = Arc::new(configured(
+        cfg.into(),
+        client.clone(),
+        overwrite.clone(),
+        #[cfg(target_os = "macos")]
+        cisco.clone(),
+    ));
     let (stop, shutdown) = watch::channel(false);
     let (tx, rx) = mpsc::channel(16);
     let view = View {
         overwrite,
         #[cfg(target_os = "macos")]
-        cisco: cisco::start(gateway.cfg.capture.transparent() || overwrite_file.is_some()).await?,
+        cisco,
         rules: None,
         parent: None,
         gateway,

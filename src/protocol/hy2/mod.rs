@@ -1,5 +1,6 @@
 mod fragment;
 pub(super) mod ports;
+mod rate;
 mod socket;
 use super::{Attached, BoxIo};
 use crate::{config::Node, datagram::Datagram, target::Target, tls};
@@ -19,7 +20,30 @@ use tokio::{
 };
 
 type Routes = Arc<Mutex<HashMap<u32, mpsc::Sender<Bytes>>>>;
+// Quinn encodes the local TLS alert as a QUIC transport error. Keep the
+// alert category, never the error text (which can include the peer name).
+fn certificate_alert(code: quinn_proto::TransportErrorCode) -> bool {
+    use rustls::AlertDescription as Alert;
+    [
+        Alert::BadCertificate,
+        Alert::UnsupportedCertificate,
+        Alert::CertificateRevoked,
+        Alert::CertificateExpired,
+        Alert::CertificateUnknown,
+        Alert::UnknownCA,
+    ]
+    .into_iter()
+    .any(|alert| code == quinn_proto::TransportErrorCode::crypto(alert.into()))
+}
+
+pub(super) struct Handshake {
+    ep: Endpoint,
+    conn: Connection,
+    started: Instant,
+    rate: Arc<rate::Rate>,
+}
 pub struct Session {
+    udp_mtu: usize,
     conn: Connection,
     routes: Routes,
     udp_enabled: bool,
@@ -48,12 +72,12 @@ async fn read_length<S: AsyncRead + Unpin>(reader: &mut S) -> Result<usize> {
 }
 
 impl Session {
-    pub async fn connect(
+    pub(super) async fn handshake(
         n: &Node,
         remote: SocketAddr,
         pipe: Datagram,
         warp: bool,
-    ) -> Result<Arc<Self>> {
+    ) -> Result<Handshake> {
         let started = Instant::now();
         let progress = |stage: &str| {
             if crate::probe::diagnostic_enabled() {
@@ -71,13 +95,16 @@ impl Session {
         // 1280-byte link. A peer may send a 1280-byte Initial before
         // processing the advertised transport parameters.
         let mtu = if warp { 1200 } else { 1340 };
+        let rate = Arc::new(rate::Rate::default());
+        tr.congestion_controller_factory(rate.clone());
         tr.keep_alive_interval(Some(Duration::from_secs(10)))
             .max_idle_timeout(Some(Duration::from_secs(35).try_into()?))
             .initial_mtu(mtu)
             .mtu_discovery_config(None)
             .datagram_receive_buffer_size(Some(2 * 1024 * 1024));
         let client = tls::quic_config(crypto, tr)?;
-        let socket = socket::Socket::new(pipe, remote, n.salamander.clone());
+        let mut socket = socket::Socket::new(pipe, remote, n.salamander.clone());
+        socket.rate = rate.clone();
         let mut settings = EndpointConfig::default();
         if warp {
             settings.max_udp_payload_size(1360)?;
@@ -95,14 +122,41 @@ impl Session {
                 anyhow::anyhow!(
                     "Hysteria QUIC {}",
                     match e {
-                        quinn::ConnectionError::TransportError(_) =>
-                            "certificate or transport failure",
+                        quinn::ConnectionError::TransportError(ref err)
+                            if certificate_alert(err.code) =>
+                            "node certificate",
+                        quinn::ConnectionError::TransportError(_) => "transport failure",
                         quinn::ConnectionError::TimedOut => "timeout",
                         _ => "connection failure",
                     }
                 )
             })?;
         progress("hy2_quic");
+        Ok(Handshake {
+            ep,
+            conn,
+            started,
+            rate,
+        })
+    }
+    pub(super) async fn authenticate(n: &Node, hs: Handshake, warp: bool) -> Result<Arc<Self>> {
+        let Handshake {
+            ep,
+            conn,
+            started,
+            rate,
+        } = hs;
+        let progress = |stage: &str| {
+            if crate::probe::diagnostic_enabled() {
+                eprintln!(
+                    "probe stage={stage} index={} warp={} elapsed_ms={}",
+                    n.index,
+                    warp,
+                    started.elapsed().as_millis()
+                );
+            }
+        };
+
         // Hysteria uses raw QUIC datagrams, not RFC 9297 HTTP/3 datagrams.
         // Advertising both lets an HTTP/3 server consume our UDP frames.
         let (mut driver, mut sender) = h3::client::builder()
@@ -116,7 +170,7 @@ impl Session {
         }));
         let req = http::Request::post("https://hysteria/auth")
             .header("hysteria-auth", &n.password)
-            .header("hysteria-cc-rx", "0")
+            .header("hysteria-cc-rx", n.tuning.down.to_string())
             .header(
                 "hysteria-padding",
                 "x".repeat(64 + rand::random::<u8>() as usize),
@@ -135,6 +189,13 @@ impl Session {
         ensure!(
             reply.status().as_u16() == 233,
             "Hysteria authentication rejected"
+        );
+        rate.negotiate(
+            n.tuning.up,
+            reply
+                .headers()
+                .get("hysteria-cc-rx")
+                .and_then(|v| v.to_str().ok()),
         );
         progress("hy2_ready");
         let udp_enabled = reply
@@ -160,6 +221,7 @@ impl Session {
             conn,
             routes,
             udp_enabled,
+            udp_mtu: n.tuning.udp_mtu as usize,
             _ep: ep,
             _tasks: guard,
         }))
@@ -192,7 +254,8 @@ impl Session {
         let mtu = self
             .conn
             .max_datagram_size()
-            .context("Hysteria UDP datagrams unavailable")?;
+            .context("Hysteria UDP datagrams unavailable")?
+            .min(self.udp_mtu);
         let (pipe, mut peer) = Datagram::pair("127.0.0.1:0".parse()?);
         let addr = target.to_string();
         let mut id = rand::random::<u32>();

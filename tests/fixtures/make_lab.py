@@ -49,6 +49,12 @@ def generate(out):
             svc["transport"] = {"type": "ws", "path": "/test"}
         if proto == "vmess":
             node.update(cipher="auto", alterId=0)
+        if proto == "vless" and ws:
+            node.update(cipher="auto", alterId=0, flow=None)
+        if proto == "anytls" or (proto == "vless" and ws):
+            node["client-fingerprint"] = "chrome"
+        if proto == "anytls":
+            node["skip-cert-verify"] = True
         if proto == "hysteria2":
             psk = secrets.token_urlsafe(24)
             svc["obfs"] = dict(type="salamander", password=psk)

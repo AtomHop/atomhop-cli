@@ -223,13 +223,7 @@ async fn request(g: Arc<Gateway>, slots: Arc<Semaphore>, p: Path, site: usize) -
             _ if elapsed >= TIMEOUT => "timeout",
             Ok(Ok(())) => "204",
             Err(_) => "timeout",
-            Ok(Err(e)) => match e.to_string().as_str() {
-                "target TLS" => "target_tls",
-                "target expected HTTP 204" => "status_not_204",
-                "node TCP unavailable" => "tcp_unavailable",
-                "REALITY peer or handshake rejected" => "node_tls",
-                _ => "other_failure",
-            },
+            Ok(Err(e)) => probe::failure_label(e),
         };
         eprintln!(
             "probe stage=https index={} ingress={} site={} result={} elapsed_ms={}",

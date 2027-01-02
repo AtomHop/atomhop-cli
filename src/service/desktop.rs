@@ -114,7 +114,7 @@ impl Desktop {
                 let prefix = Arc::new(Overwrite::parse(data)?);
                 if op == "checkOverwrite" {
                     return Ok(
-                        json!({"authorized":true,"running":self.session.is_some(),"routes":{},"ignored":prefix.ignored,"ruleCount":prefix.len()}),
+                        json!({"authorized":true,"running":self.session.is_some(),"routes":{},"ignored":prefix.ignored,"ruleCount":prefix.len(),"dnsCount":prefix.dns_len()}),
                     );
                 }
                 let yaml = String::from_utf8(data.to_owned())?;
@@ -172,6 +172,7 @@ impl Desktop {
             result["overwrite"] = json!(self.yaml);
             result["ignored"] = json!(self.prefix.ignored);
             result["ruleCount"] = json!(self.prefix.len());
+            result["dnsCount"] = json!(self.prefix.dns_len());
         }
         result["authorized"] = json!(self.authorized);
         result["report"] = report;
@@ -258,7 +259,12 @@ impl Running {
                 None
             };
             let cfg = Config::pool(port, nodes.clone(), id.into(), members(&nodes, ids), mode);
-            let gateway = Arc::new(Gateway::new(Arc::new(cfg), warp.clone()));
+            let gateway = Arc::new(configured(
+                Arc::new(cfg),
+                warp.clone(),
+                prefix.clone(),
+                cisco.clone(),
+            ));
             if id != SYSTEM {
                 ports.push((owners[id].clone(), port))
             }
@@ -333,8 +339,14 @@ impl Running {
             .collect();
         for v in &mut views {
             v.overwrite = prefix.clone();
+            v.gateway.dns.set_active(None);
+            v.gateway = v.fresh_gateway(v.gateway.cfg.clone());
+            v.gateway.dns.set_active(v.active);
+            v.generation += 1;
             v.serial += 1;
         }
+        self.history.lock().unwrap().clear();
+        let _ = self.changes.send(());
     }
     fn apply(&self, lib: &Library, nodes: &[crate::config::Node]) {
         let mut changed = false;
@@ -372,7 +384,9 @@ impl Running {
                     })
             });
             let cfg = Config::pool(cfg.port, nodes.to_vec(), id.clone(), selected, cfg.warp);
-            v.gateway = Arc::new(Gateway::new(Arc::new(cfg), v.gateway.warp.clone()));
+            v.gateway.dns.set_active(None);
+            v.gateway = v.fresh_gateway(Arc::new(cfg));
+            v.gateway.dns.set_active(active);
             v.parent = ids.is_none().then(|| self.apps[SYSTEM].clone());
             v.active = active;
             v.serial += 1;
@@ -438,7 +452,7 @@ struct Round {
     source: Sources,
     probes: Arc<measure::Probes>,
     slots: Arc<Semaphore>,
-    cache: Mutex<HashMap<Path, Cell>>,
+    cache: Arc<Mutex<HashMap<Path, Cell>>>,
     history: History,
     now: Duration,
     sweep: bool,
@@ -576,6 +590,7 @@ impl Cursor {
             return false;
         }
         live.active = Some(p);
+        live.gateway.dns.set_active(Some(p));
         live.reason = reason;
         live.serial += 1;
         live.last_probe = Some(s.ms);
@@ -659,6 +674,7 @@ impl Cursor {
                 return;
             }
             live.active = None;
+            live.gateway.dns.set_active(None);
             live.verified_at = None;
             live.last_probe = None;
             live.serial += 1;
@@ -730,14 +746,14 @@ async fn schedule(apps: Apps, mut changes: watch::Receiver<()>, history: History
                 for app in apps.values() {
                     let mut v = app.view.write().unwrap();
                     v.active = None;
+                    v.gateway.dns.set_active(None);
                     v.last_probe = None;
                     v.online = current.is_some();
                     v.generation += 1;
                     v.serial += 1;
                     v.reason = "network_changed";
                     v.verified_at = None;
-                    v.gateway =
-                        Arc::new(Gateway::new(v.gateway.cfg.clone(), v.gateway.warp.clone()));
+                    v.gateway = v.fresh_gateway(v.gateway.cfg.clone());
                 }
             }
             network = current;
@@ -764,19 +780,35 @@ async fn schedule(apps: Apps, mut changes: watch::Receiver<()>, history: History
             // fairly when several groups share a newly imported pool.
             extra = cold_budget(remaining, &mut cold, &history);
         }
-        let r = Round {
-            source,
-            probes: measure::Probes::new(gateway, None, slots.clone()),
-            slots: slots.clone(),
-            cache: Mutex::default(),
-            history: history.clone(),
-            now,
-            sweep,
-            warp,
-        };
+        // Share measurements only where the verified DNS carrier is the
+        // same. Each group still verifies through its own ingress.
+        let mut caches = HashMap::new();
+        let rounds: BTreeMap<_, _> = apps
+            .iter()
+            .map(|(id, app)| {
+                let v = app.current();
+                let cache = caches
+                    .entry(v.active)
+                    .or_insert_with(|| Arc::new(Mutex::new(HashMap::new())))
+                    .clone();
+                (
+                    id.clone(),
+                    Round {
+                        source,
+                        probes: measure::Probes::new(v.gateway, None, slots.clone()),
+                        slots: slots.clone(),
+                        cache,
+                        history: history.clone(),
+                        now,
+                        sweep,
+                        warp,
+                    },
+                )
+            })
+            .collect();
         let jobs = cursors
             .iter_mut()
-            .map(|(id, c)| c.check(&r, &apps[id], &extra));
+            .map(|(id, c)| c.check(&rounds[id], &apps[id], &extra));
         tokio::select! {
             _=changes.changed()=>{tick.reset_immediately();}
             _=timeout(Duration::from_secs(CHECK-1),join_all(jobs))=>{}
@@ -1024,7 +1056,7 @@ mod tests {
             source: route_source().unwrap(),
             probes: measure::Probes::new(sys.current().gateway, None, slots.clone()),
             slots: slots.clone(),
-            cache: Mutex::default(),
+            cache: Default::default(),
             history: History::default(),
             now: Duration::from_secs(seconds),
             sweep: false,

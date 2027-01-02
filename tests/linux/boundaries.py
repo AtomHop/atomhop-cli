@@ -55,6 +55,8 @@ def suite(source, root):
         assert not state.exists(), checks
 
     check(base, 0, b"valid=1 skipped=0")
+    check({"proxies": [{**node, "client-fingerprint": "chrome",
+                        "skip-cert-verify": True}]}, 0, b"skip-cert-verify ignored")
     prefix = work / "local.yaml"
     for rules, code, message in [
         ("", 0, b"overwrite=0 ignored=0"),
@@ -98,18 +100,20 @@ def suite(source, root):
     for members in [["A", "A"], ["A", "UNKNOWN"], ["REJECT"]]:
         check({**base, "proxy-groups": [dict(name="P", type="select", proxies=members)]})
     for extra in [{"tls": False}, {"password": None}, {"network": "grpc"},
-                  {"skip-cert-verify": True}, {"fingerprint": "00"},
+                  {"skip-cert-verify": "sometimes"}, {"fingerprint": "00"},
                   {"servername": "a.test", "sni": "b.test"}, {"ws-opts": {"path": "/"}},
                   {"network": "ws", "ws-opts": {"path": "not-absolute"}},
                   {"network": "ws", "ws-opts": {"headers": {"Host": "bad\nvalue"}}},
                   {"type": "vmess", "uuid": str(uuid.uuid4()), "alterId": 7},
                   {"type": "hy2", "ports": "8000-7999"},
                   {"type": "hy2", "ports": "1-4097"},
-                  {"type": "hy2", "ports": "443,444", "hop-interval": 4},
+                  {"type": "hy2", "ports": "443,444", "hop-interval": "4-oops"},
                   {"type": "hy2", "obfs": "salamander"},
                   {"type": "vless", "uuid": str(uuid.uuid4()), "flow": "xtls-rprx-vision"},
                   {"type": "anytls", "network": "ws"}, {secret: "ignored"}]:
         check({"proxies": [{**node, **extra}]})
+    for extra in [{"hop-interval": 4}, {"hop-interval":"1-7"}, {"udp-mtu":1197, "up":"20 Mbps", "down":"50 MBps"}]:
+        check({"proxies":[{**node, "type":"hy2", "ports":"443,444", **extra}]},0)
     for alias in ["HY2", "hy2", "hysteria2"]:
         check({"proxies": [{**node, "type": alias, "ports": "443,445-446",
                             "hop-interval": 5}]}, 0, b"protocol=hysteria2")

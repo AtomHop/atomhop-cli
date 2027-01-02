@@ -3,8 +3,7 @@
 //! listener verifies the exact path. Ordinary clients keep the old snapshot.
 use super::measure::{Probes, Scores};
 use super::{
-    App, Arc, Config, Context, Duration, Gateway, Mode, Path, Relaxed, Result, View, WarpMode,
-    bail,
+    App, Arc, Config, Context, Duration, Mode, Path, Relaxed, Result, View, WarpMode, bail,
     control::{Command, Task},
     ensure, epoch, mpsc,
 };
@@ -168,6 +167,7 @@ impl Engine {
             }
             next.warp_status = live.warp_status;
             next.captured = live.captured;
+            next.gateway.dns.set_active(next.active);
             *live = next;
         }
         if p.warp {
@@ -355,6 +355,7 @@ impl Engine {
             return;
         }
         live.active = None;
+        live.gateway.dns.set_active(None);
         live.serial += 1;
         live.reason = "all_failed";
         live.verified_at = None;
@@ -414,6 +415,7 @@ impl Engine {
             live.online = source.is_some();
             live.serial += 1;
             live.active = None;
+            live.gateway.dns.set_active(None);
             live.verified_at = None;
             live.healthy = 0;
             live.warp_candidates = 0;
@@ -432,10 +434,7 @@ impl Engine {
                     live.warp_status = "identity_ready";
                 }
             }
-            live.gateway = Arc::new(Gateway::new(
-                live.gateway.cfg.clone(),
-                live.gateway.warp.clone(),
-            ));
+            live.gateway = live.fresh_gateway(live.gateway.cfg.clone());
         }
         if self.source.is_none() {
             return;
@@ -657,7 +656,7 @@ impl Engine {
                         warp: old.warp,
                     })
                 }
-                next.gateway = Arc::new(Gateway::new(Arc::new(c), next.gateway.warp.clone()));
+                next.gateway = next.fresh_gateway(Arc::new(c));
                 next.generation += 1;
                 next.healthy = 0;
                 next.warp_candidates = 0;

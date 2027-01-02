@@ -27,6 +27,7 @@ struct Counts {
     small_sent: usize,
 }
 pub struct Socket {
+    pub(super) rate: Arc<super::rate::Rate>,
     counts: Mutex<Counts>,
     dst: SocketAddr,
     local: SocketAddr,
@@ -37,6 +38,7 @@ pub struct Socket {
 impl Socket {
     pub fn new(pipe: Datagram, dst: SocketAddr, secret: Option<Vec<u8>>) -> Self {
         Self {
+            rate: Default::default(),
             counts: Mutex::default(),
             dst,
             local: pipe.local,
@@ -65,15 +67,36 @@ impl std::fmt::Debug for Socket {
 }
 
 #[derive(Debug)]
-struct Ready;
+struct Ready {
+    rate: Arc<super::rate::Rate>,
+    timer: Option<Pin<Box<tokio::time::Sleep>>>,
+}
 impl UdpPoller for Ready {
-    fn poll_writable(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(t) = self
+            .rate
+            .deadline()
+            .filter(|&t| t > tokio::time::Instant::now())
+        {
+            let timer = self
+                .timer
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(t)));
+            if timer.deadline() != t {
+                timer.as_mut().reset(t)
+            }
+            if timer.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+        }
         Poll::Ready(Ok(()))
     }
 }
 impl AsyncUdpSocket for Socket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(Ready)
+        Box::pin(Ready {
+            rate: self.rate.clone(),
+            timer: None,
+        })
     }
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local)
@@ -81,6 +104,9 @@ impl AsyncUdpSocket for Socket {
     fn try_send(&self, tx: &Transmit<'_>) -> io::Result<()> {
         if tx.destination != self.dst {
             return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if !self.rate.permit(tx.contents.len()) {
+            return Err(io::ErrorKind::WouldBlock.into());
         }
         let data = if let Some(key) = &self.secret {
             let mut b = Vec::with_capacity(8 + tx.contents.len());

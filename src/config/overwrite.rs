@@ -11,13 +11,23 @@ const LIMIT: usize = 128 * 1024;
 #[derive(Default)]
 pub struct Overwrite {
     rules: Vec<Rule>,
+    pub(crate) dns: Vec<http::Uri>,
     pub ignored: Vec<usize>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
+    #[serde(default)]
     rules: Vec<String>,
+    #[serde(default)]
+    dns: Option<Dns>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct Dns {
+    proxy_server_nameserver: Vec<String>,
 }
 
 fn invalid(line: usize) -> anyhow::Error {
@@ -45,34 +55,90 @@ impl Overwrite {
         let text = std::str::from_utf8(input)
             .map_err(|_| invalid(1))?
             .trim_start_matches('\u{feff}');
-        let mut lines = text
-            .lines()
-            .enumerate()
-            .map(|(i, v)| (i + 1, v.trim()))
-            .filter(|(_, v)| !v.is_empty() && !v.starts_with('#') && *v != "---" && *v != "...");
         let mut out = Self::default();
-        let Some((first, header)) = lines.next() else {
-            return Ok(out);
-        };
-        if !header.starts_with("rules:") {
-            return Err(invalid(first));
-        }
-        let rows: Vec<_> = lines.collect();
-        // Only block sequences of scalar rules. No external rule providers,
-        // aliases or folded strings: diagnostics identify a physical line.
-        for &(i, s) in &rows {
-            let s = s.strip_prefix("- ").ok_or_else(|| invalid(i))?.trim_start();
-            if s.starts_with(['&', '*', '!', '|', '>']) || s.is_empty() {
+        let mut rows = Vec::new();
+        let mut servers = Vec::new();
+        let mut first = 0;
+        let mut in_dns = false;
+        let mut dns_header = None;
+        for (offset, raw) in text.lines().enumerate() {
+            let i = offset + 1;
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || matches!(line, "---" | "...") {
+                continue;
+            }
+            if first == 0 {
+                first = i;
+            }
+            let key = line.split(" #").next().unwrap().trim_end();
+            match key {
+                "rules:" | "rules: []" => {
+                    in_dns = false;
+                    continue;
+                }
+                "dns:" => {
+                    in_dns = true;
+                    dns_header = Some(i);
+                    continue;
+                }
+                "proxy-server-nameserver:" if in_dns => continue,
+                _ => {}
+            }
+            let value = line
+                .strip_prefix("- ")
+                .ok_or_else(|| invalid(i))?
+                .trim_start();
+            if value.starts_with(['&', '*', '!', '|', '>']) || value.is_empty() {
                 return Err(invalid(i));
             }
+            if in_dns {
+                if servers.len() == 8 {
+                    return Err(invalid(i));
+                }
+                servers.push(i);
+            } else {
+                if rows.len() == 2048 {
+                    return Err(invalid(i));
+                }
+                rows.push((i, line));
+            }
         }
-        if rows.len() > 2048 {
-            return Err(invalid(rows[2048].0));
+        if first == 0 {
+            return Ok(out);
         }
         let doc: Document = serde_yaml_ng::from_str(text)
             .map_err(|e| invalid(e.location().map_or(first, |l| l.line())))?;
         if doc.rules.len() != rows.len() {
             return Err(invalid(first));
+        }
+        if let Some(i) = dns_header {
+            let dns = doc.dns.ok_or_else(|| invalid(i))?.proxy_server_nameserver;
+            if dns.is_empty() || dns.len() != servers.len() {
+                return Err(invalid(i));
+            }
+            for (url, line) in dns.into_iter().zip(servers) {
+                let uri: http::Uri = url.parse().map_err(|_| invalid(line))?;
+                let authority = uri.authority().ok_or_else(|| invalid(line))?;
+                let host = authority
+                    .host()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']');
+                let suffix = &authority.as_str()[authority.host().len()..];
+                if !url.starts_with("https://")
+                    || url.contains(['#', '@', '?', '\\'])
+                    || url.len() > 1024
+                    || uri.path() == "/"
+                    || !uri.path().starts_with('/')
+                    || !host.is_ascii()
+                    || (host.parse::<std::net::IpAddr>().is_err()
+                        && (domain(host).is_none() || host.contains('_') || host.ends_with('.')))
+                    || (!suffix.is_empty() && authority.port_u16().is_none_or(|p| p == 0))
+                    || out.dns.contains(&uri)
+                {
+                    return Err(invalid(line));
+                }
+                out.dns.push(uri);
+            }
         }
         for (row, (i, _)) in doc.rules.iter().zip(rows) {
             let parts: Vec<_> = row.split(',').map(str::trim).collect();
@@ -143,7 +209,10 @@ impl Overwrite {
         self.rules.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.rules.is_empty()
+        self.rules.is_empty() && self.dns.is_empty()
+    }
+    pub fn dns_len(&self) -> usize {
+        self.dns.len()
     }
 
     pub(crate) fn decide(&self, target: &Target, hint: Option<&Target>) -> Option<Decision> {
@@ -207,6 +276,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn node_dns_is_separate_and_strict() {
+        let dns = "dns:\n  proxy-server-nameserver:\n    - https://dns.google/dns-query\n    - https://[2606:4700:4700::1111]:8443/dns-query\n";
+        let p = Overwrite::parse(dns.as_bytes()).unwrap();
+        assert_eq!(p.len(), 0);
+        assert_eq!(p.dns_len(), 2);
+        assert!(!p.is_empty());
+        for text in [
+            format!("{dns}rules:\n - MATCH,DIRECT"),
+            format!("rules:\n - DOMAIN,x.net,DIRECT\n{dns}"),
+        ] {
+            assert_eq!(Overwrite::parse(text.as_bytes()).unwrap().dns_len(), 2);
+        }
+        for url in [
+            "http://secret.org/dns",
+            "https://secret.org:0/dns",
+            "https://secret.org:99999/dns",
+            "https://secret.org/",
+            "https://secret.org/dns?a",
+            "https://me@secret.org/dns",
+            "https://secret.org/dns#x",
+            "https://secret.org/dns\n    - https://secret.org/dns",
+        ] {
+            let text = format!("dns:\n  proxy-server-nameserver:\n    - {url}");
+            let msg = Overwrite::parse(text.as_bytes()).err().unwrap().to_string();
+            assert!(msg.starts_with("Invalid overwrite at line "));
+            assert!(!msg.contains("secret"));
+        }
+        for text in [
+            "dns:",
+            "dns:\n  proxy-server-nameserver: []",
+            "dns:\n  nameserver:\n    - https://secret.org/dns",
+        ] {
+            assert!(Overwrite::parse(text.as_bytes()).is_err());
+        }
+    }
     #[test]
     fn invalid_input_is_redacted() {
         for text in [

@@ -1,6 +1,6 @@
 //! Import only standalone node definitions. Routing, listeners and capture are
 //! configured locally, never by a downloaded subscription.
-use super::{Config, V, WarpMode, credentials};
+use super::{Config, Node, Skipped, V, WarpMode, credentials, node::DISPLAY_FIELDS};
 use crate::{error, state::State};
 use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
@@ -98,17 +98,67 @@ pub(crate) async fn request(
     Ok(result)
 }
 
-pub(crate) fn rows(input: &[u8]) -> Result<Vec<V>> {
+// Provider lists sometimes encode notices as loopback servers. Never dial
+// those literal addresses from a URL import. Explicit local peers stay valid.
+fn local_address(row: &V) -> bool {
+    let Some(host) = row["server"].as_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+            let ip = ip.to_canonical();
+            ip.is_unspecified() || ip.is_loopback()
+        })
+}
+
+pub(crate) struct Rows {
+    pub valid: Vec<(Node, V)>,
+    pub skipped: Vec<Skipped>,
+}
+pub(crate) fn rows(input: &[u8], remote: bool) -> Result<Rows> {
     ensure!(input.len() <= MAX, "YAML exceeds 4 MiB");
     let mut doc: V =
         serde_yaml_ng::from_slice(input).map_err(|_| anyhow::anyhow!("Invalid YAML"))?;
     credentials::preserve(&mut doc, input)
         .map_err(|_| anyhow::anyhow!("Invalid YAML credentials"))?;
-    let list = doc["proxies"]
-        .as_sequence()
+    let list = doc
+        .get_mut("proxies")
+        .and_then(V::as_sequence_mut)
         .context("Expected a YAML proxies list")?;
     ensure!(list.len() <= 4096, "Too many servers");
-    Ok(list.clone())
+    let mut valid = Vec::new();
+    let mut skipped = Vec::new();
+    // Keep the original one-based ordinal even when an earlier row was a local notice.
+    for (i, mut row) in std::mem::take(list).into_iter().enumerate() {
+        let index = i + 1;
+        if remote && local_address(&row) {
+            skipped.push(Skipped {
+                index,
+                field: "local-address".into(),
+            });
+            continue;
+        }
+        match Node::parse(index, &row) {
+            Ok(node) => {
+                if let Some(map) = row.as_mapping_mut() {
+                    for field in DISPLAY_FIELDS {
+                        map.remove(*field);
+                    }
+                }
+                valid.push((node, row));
+            }
+            Err(err) => skipped.push(Skipped {
+                index,
+                field: match err.to_string().as_str() {
+                    "password" | "uuid" | "obfs-password" => "credentials".into(),
+                    field => field.to_owned(),
+                },
+            }),
+        }
+    }
+    Ok(Rows { valid, skipped })
 }
 
 pub fn summary(config: &Config) -> Value {
@@ -117,18 +167,18 @@ pub fn summary(config: &Config) -> Value {
         .iter()
         .map(|n| json!({"name":n.name,"protocol":n.kind.label()}))
         .collect();
-    json!({"schema":1,"nodes":nodes,"mixed_port":config.port,"warp_mode":config.warp,"capture":config.capture,"skipped":config.skipped.len()})
+    json!({"schema":1,"nodes":nodes,"mixed_port":config.port,"warp_mode":config.warp,"capture":config.capture,"skipped":config.skipped.len(),"skip_reasons":config.skipped,
+        "ignored_skip_verify":config.nodes.iter().filter(|n| n.ignored_skip_verify).count()})
 }
 
 fn prepare(input: &[u8], opts: &Options) -> Result<(Value, Value)> {
-    ensure!(input.len() <= MAX, "input exceeds 4 MiB");
-    let mut doc: V = serde_yaml_ng::from_slice(input)
-        .map_err(|_| anyhow::anyhow!("invalid subscription YAML"))?;
-    credentials::preserve(&mut doc, input)?;
-    let list = doc["proxies"]
-        .as_sequence()
-        .context("expected a YAML proxies list")?;
-    ensure!(list.len() <= 4096, "too many nodes");
+    let Rows { valid, skipped } = rows(input, opts.url_stdin)?;
+    ensure!(
+        !valid.is_empty(),
+        "no valid nodes ({})",
+        Skipped::summary(&skipped)
+    );
+    let list: Vec<_> = valid.into_iter().map(|(_, row)| row).collect();
     #[cfg(target_os = "linux")]
     let capture = json!({"mode":"explicit"});
     #[cfg(target_os = "macos")]
@@ -149,25 +199,18 @@ fn prepare(input: &[u8], opts: &Options) -> Result<(Value, Value)> {
     // Avoid json!'s panic on mapping keys that cannot be represented as JSON.
     let proxies =
         serde_json::to_value(list).map_err(|_| anyhow::anyhow!("invalid proxy encoding"))?;
-    let mut profile = json!({"mixed-port":opts.mixed_port,"allow-lan":false,"proxies":proxies,
+    let profile = json!({"mixed-port":opts.mixed_port,"allow-lan":false,"proxies":proxies,
         "atomhop":{"capture":capture,"warp":{"mode":opts.warp_mode}},
         "rules":["IP-CIDR,127.0.0.0/8,DIRECT","IP-CIDR,10.0.0.0/8,DIRECT","IP-CIDR,172.16.0.0/12,DIRECT",
             "IP-CIDR,192.168.0.0/16,DIRECT","IP-CIDR,169.254.0.0/16,DIRECT","IP-CIDR6,::1/128,DIRECT",
             "IP-CIDR6,fc00::/7,DIRECT","IP-CIDR6,fe80::/10,DIRECT","MATCH,PROXY"]});
-    let config = Config::parse(&serde_json::to_vec(&profile)?)?;
-    let info = summary(&config);
-    // Persist only the entries eligible for this CLI. Indexes are one-based.
-    if !config.skipped.is_empty() {
-        let selected: Vec<_> = config
-            .nodes
-            .iter()
-            .map(|n| profile["proxies"][n.index - 1].take())
-            .collect();
-        profile["proxies"] = Value::Array(selected);
-    }
     let bytes = serde_json::to_vec(&profile)?;
     ensure!(bytes.len() <= MAX, "generated profile exceeds 4 MiB");
-    Config::parse(&bytes)?;
+    let config = Config::parse(&bytes)?;
+    ensure!(config.skipped.is_empty(), "invalid generated profile");
+    let mut info = summary(&config);
+    info["skipped"] = skipped.len().into();
+    info["skip_reasons"] = json!(skipped);
     Ok((profile, info))
 }
 
@@ -283,10 +326,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn nodes_only_preserves_scalar_spelling() {
-        let opts = Options {
-            url_stdin: false,
+    fn options(url_stdin: bool) -> Options {
+        Options {
+            url_stdin,
             reuse: false,
             mixed_port: 17897,
             warp_mode: WarpMode::Off,
@@ -294,7 +336,84 @@ mod tests {
             apps: vec![],
             #[cfg(target_os = "macos")]
             trial_seconds: None,
-        };
+        }
+    }
+
+    #[test]
+    fn remote_import_preserves_verification_and_filters_local_notices() {
+        let data = br#"proxies:
+  - {name: a, type: anytls, server: a.test, port: 443, password: 00013, client-fingerprint: chrome, skip-cert-verify: true}
+  - {name: b, type: vless, server: b.test, port: 443, uuid: 8c02caa2-bcd4-49bc-9e00-f0b939c65c2c, tls: true, cipher: auto, alterId: '0', flow: null, network: ws, ws-opts: {path: /ws, headers: {Host: c.test}}, client-fingerprint: chrome}
+  - {name: c, type: trojan, server: c.test, port: 443, password: demo, client-fingerprint: chrome, skip-cert-verify: yes}
+  - {name: d, type: hy2, server: d.test, port: 443, password: demo, skip-cert-verify: 1}
+  - {name: notice, type: vmess, server: 127.0.0.1, port: 20003, uuid: 8c02caa2-bcd4-49bc-9e00-f0b939c65c2c}
+  - {name: broken, type: invalid}
+"#;
+        let (profile, info) = prepare(data, &options(true)).unwrap();
+        assert_eq!(info["skipped"], 2);
+        assert_eq!(info["ignored_skip_verify"], 3);
+        assert_eq!(profile["proxies"][0]["password"], "00013");
+        let cfg = Config::parse(&serde_json::to_vec(&profile).unwrap()).unwrap();
+        assert_eq!(cfg.nodes.len(), 4);
+        assert!(cfg.nodes.iter().all(|n| n.tls && n.pin.is_none()));
+        assert_eq!(cfg.nodes[1].ws.as_ref().unwrap().path, "/ws");
+        assert!(!info.to_string().contains("00013"));
+        for host in [
+            "127.1.2.3",
+            "::1",
+            "::ffff:127.0.0.1",
+            "LOCALHOST.",
+            "x.localhost",
+            "0.0.0.0",
+            "::",
+        ] {
+            let input = format!(
+                "proxies: [{{name: test, type: trojan, server: '{host}', port: 443, password: abc}}]"
+            );
+            assert!(prepare(input.as_bytes(), &options(true)).is_err());
+            assert!(prepare(input.as_bytes(), &options(false)).is_ok());
+        }
+        for bad in ["null", "42", "[]", "proxies: 12"] {
+            assert!(prepare(bad.as_bytes(), &options(true)).is_err());
+        }
+    }
+
+    #[test]
+    fn vless_rejects_non_defaults_and_bad_tls_hints() {
+        for extra in [
+            "cipher: aes-128-gcm",
+            "alterId: 1",
+            "alter-id: -1",
+            "client-fingerprint: no-such-client",
+            "fingerprint: chrome",
+            "skip-cert-verify: maybe",
+        ] {
+            let input = format!(
+                "proxies: [{{name: test, type: vless, server: v.test, port: 443, uuid: 8c02caa2-bcd4-49bc-9e00-f0b939c65c2c, tls: true, {extra}}}]"
+            );
+            assert!(prepare(input.as_bytes(), &options(true)).is_err());
+        }
+    }
+
+    #[test]
+    fn imported_resolvers_cannot_override_local_dns() {
+        let input = br#"dns:
+  enable: true
+  proxy-server-nameserver: [https://untrusted.example.org/resolve]
+  nameserver: [192.0.2.123]
+proxies:
+  - {name: node, type: trojan, server: server.example.org, port: 443, password: demo}
+rules: [MATCH,DIRECT]"#;
+        for remote in [false, true] {
+            let (profile, report) = prepare(input, &options(remote)).unwrap();
+            assert!(profile.get("dns").is_none());
+            assert_eq!(profile["proxies"][0]["server"], "server.example.org");
+            assert!(!format!("{profile}{report}").contains("untrusted"));
+        }
+    }
+    #[test]
+    fn nodes_only_preserves_scalar_spelling() {
+        let opts = options(false);
         let (out, info) =
             prepare(include_bytes!("../../tests/fixtures/mixed.yaml"), &opts).unwrap();
         assert_eq!(info["skipped"], 6);
@@ -302,5 +421,33 @@ mod tests {
         assert_eq!(out["proxies"][0]["password"], "00045");
         assert_eq!(out["proxies"][2]["password"], "false");
         assert!(!info.to_string().contains("password"));
+    }
+
+    #[test]
+    fn metadata_is_never_stored_and_skips_use_source_positions() {
+        let yaml = br#"proxies:
+  - {name: notice, type: trojan, server: localhost, port: 443, password: secret}
+  - {name: valid, type: trojan, server: example.test, port: 443, password: secret, icon: 'https://img.example.test/?token=private', custom-label: private, remark: private, description: private}
+  - {name: bad, type: trojan, server: example.test, port: 444, password: secret, private-key-unknown: private}
+  - {name: bad2, type: trojan, server: example.test, port: 445, password: secret, custom-label: {network: ws}}
+  - {name: bad3, type: trojan, server: example.test, port: 446, password: secret, dialer-proxy: private}
+"#;
+        let (profile, info) = prepare(yaml, &options(true)).unwrap();
+        assert_eq!(profile["proxies"].as_array().unwrap().len(), 1);
+        assert!(!profile.to_string().contains("private"));
+        assert_eq!(info["skipped"], 4);
+        assert_eq!(
+            info["skip_reasons"],
+            json!([
+                {"index":1,"field":"local-address"},{"index":3,"field":"unknown-option"},
+                {"index":4,"field":"display-metadata"},{"index":5,"field":"dialer-proxy"}
+            ])
+        );
+        for value in ["secret", "private", "token"] {
+            assert!(!info.to_string().contains(value));
+        }
+        let bad = b"proxies: [{name: test, type: trojan, private-secret: private}]";
+        let error = prepare(bad, &options(false)).unwrap_err().to_string();
+        assert!(error.contains("1 unknown-option") && !error.contains("private"));
     }
 }

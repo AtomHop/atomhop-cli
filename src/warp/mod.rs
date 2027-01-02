@@ -1,5 +1,6 @@
 pub mod enroll;
 mod h2;
+pub(crate) mod resolver;
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum Transport {

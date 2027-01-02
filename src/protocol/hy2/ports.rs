@@ -6,7 +6,7 @@ use crate::{config::Node, warp::stack::Stack};
 use anyhow::Result;
 use rand::Rng;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tokio::time::{Instant, MissedTickBehavior, interval_at};
+use tokio::time::{Instant, sleep};
 
 async fn open(stack: Option<&Stack>, addr: SocketAddr) -> Result<Datagram> {
     match stack {
@@ -39,11 +39,13 @@ pub async fn channel(
     if choices.len() == 1 {
         return Ok(current);
     }
-    let interval = Duration::from_secs(n.hop_interval);
+    let min = n.hop_interval;
+    let max = n.tuning.hop_max.unwrap_or(min);
+    let interval = move || Duration::from_secs(rand::thread_rng().gen_range(min..=max));
     let (pipe, mut peer) = Datagram::pair(current.local);
     tokio::spawn(async move {
-        let mut timer = interval_at(Instant::now() + interval, interval);
-        timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let timer = sleep(interval());
+        tokio::pin!(timer);
         let mut previous: Option<Datagram> = None;
         loop {
             tokio::select! {
@@ -60,7 +62,8 @@ pub async fn channel(
                     Some(bytes)=>{let _=peer.tx.try_send(bytes);}
                     None=>previous=None,
                 },
-                _=timer.tick()=>{
+                _= &mut timer=>{
+                    timer.as_mut().reset(Instant::now()+interval());
                     let next=SocketAddr::new(target.ip(),pick(&choices,Some(target.port())));
                     if let Ok(channel)=open(stack.as_deref(),next).await{
                         previous=Some(std::mem::replace(&mut current,channel));

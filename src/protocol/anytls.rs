@@ -1,6 +1,7 @@
 //! AnyTLS v2 session management. Each gateway has a separate pool per
 //! (node, ingress). Streams are independently bounded and never replayed.
 use super::{BoxIo, bridge};
+use crate::config::tuning::Idle;
 use crate::{config::Node, target::Target};
 use anyhow::{Result, bail, ensure};
 use bytes::Bytes;
@@ -108,18 +109,88 @@ fn frame(out: &mut Vec<u8>, cmd: u8, id: u32, data: &[u8]) {
 }
 type Sessions = Arc<Mutex<HashMap<u32, mpsc::Sender<Bytes>>>>;
 pub struct Pool {
-    pub session: tokio::sync::Mutex<Option<Arc<Session>>>,
+    sessions: Arc<Mutex<Free>>,
     scheme: Arc<RwLock<Scheme>>,
 }
 impl Default for Pool {
     fn default() -> Self {
         Self {
-            session: Default::default(),
+            sessions: Default::default(),
             scheme: Arc::new(RwLock::new(Scheme::parse(INITIAL.as_bytes()).unwrap())),
         }
     }
 }
+#[derive(Default)]
+struct Free {
+    idle: Vec<(Instant, Arc<Session>)>,
+    running: bool,
+}
+impl Free {
+    fn expire(&mut self, policy: Idle, now: Instant) {
+        self.idle.retain(|(_, s)| s.alive());
+        let keep = self.idle.len().saturating_sub(policy.minimum);
+        let timeout = Duration::from_secs(policy.timeout);
+        let expired = self
+            .idle
+            .iter()
+            .take(keep)
+            .take_while(|(t, _)| now.saturating_duration_since(*t) >= timeout)
+            .count();
+        self.idle.drain(..expired);
+        for (t, _) in &mut self.idle {
+            if now.saturating_duration_since(*t) >= timeout {
+                *t = now
+            }
+        }
+    }
+}
+impl Pool {
+    pub fn take(&self) -> Option<Arc<Session>> {
+        let mut free = self.sessions.lock().unwrap();
+        while let Some((_, s)) = free.idle.pop() {
+            if s.alive() {
+                return Some(s);
+            }
+        }
+        None
+    }
+}
+struct Return {
+    pool: std::sync::Weak<Mutex<Free>>,
+    policy: Idle,
+}
+impl Return {
+    fn recycle(self, s: Arc<Session>) {
+        let Some(pool) = self.pool.upgrade() else {
+            return;
+        };
+        let mut free = pool.lock().unwrap();
+        if free.idle.len() == 128 {
+            free.idle.remove(0);
+        }
+        free.idle.push((Instant::now(), s));
+        if free.running {
+            return;
+        }
+        free.running = true;
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(self.policy.check)).await;
+                let Some(pool) = self.pool.upgrade() else {
+                    return;
+                };
+                let mut free = pool.lock().unwrap();
+                free.expire(self.policy, Instant::now());
+                if free.idle.is_empty() {
+                    free.running = false;
+                    return;
+                }
+            }
+        });
+    }
+}
 pub struct Session {
+    _hold: tokio::sync::oneshot::Sender<()>,
     alive: Arc<AtomicBool>,
     peers: Sessions,
     next: AtomicU32,
@@ -142,7 +213,9 @@ impl Session {
         let (out, mut outgoing) = mpsc::channel::<Vec<u8>>(128);
         let peers = Sessions::default();
         let active = Arc::new(AtomicBool::new(true));
+        let (hold, stop) = tokio::sync::oneshot::channel();
         let s = Arc::new(Self {
+            _hold: hold,
             alive: active.clone(),
             peers: peers.clone(),
             next: AtomicU32::new(1),
@@ -209,18 +282,7 @@ impl Session {
                 #[allow(unreachable_code)]
                 Ok::<_, anyhow::Error>(())
             };
-            let idle = async {
-                let mut last = Instant::now();
-                loop {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    if !peers.lock().unwrap().is_empty() {
-                        last = Instant::now()
-                    } else if last.elapsed() > Duration::from_secs(60) || out.strong_count() == 1 {
-                        break;
-                    }
-                }
-            };
-            tokio::select! {_=sender=>{},_=reader=>{},_=idle=>{}}
+            tokio::select! {_=sender=>{},_=reader=>{},_=stop=>{}}
             active.store(false, Ordering::Release);
             peers.lock().unwrap().clear();
         });
@@ -229,7 +291,12 @@ impl Session {
     pub fn alive(&self) -> bool {
         self.alive.load(Ordering::Acquire) && self.next.load(Ordering::Relaxed) < u32::MAX - 1
     }
-    pub async fn open(self: &Arc<Self>, target: &Target, udp: bool) -> Result<BoxIo> {
+    pub async fn open(
+        self: &Arc<Self>,
+        target: &Target,
+        udp: bool,
+        reuse: Option<(&Pool, Idle)>,
+    ) -> Result<BoxIo> {
         ensure!(self.alive(), "AnyTLS session closed");
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let mut cmd = Vec::new();
@@ -255,6 +322,14 @@ impl Session {
         }
         permit.send(cmd);
         let session = self.clone();
+        let close = Close {
+            session: session.clone(),
+            id,
+            reuse: reuse.map(|(pool, policy)| Return {
+                pool: Arc::downgrade(&pool.sessions),
+                policy,
+            }),
+        };
         Ok(bridge(move |mut input, mut output| async move {
             let up = async {
                 let mut b = vec![0; 16384];
@@ -276,15 +351,13 @@ impl Session {
                 output.shutdown().await?;
                 Ok::<_, anyhow::Error>(())
             };
-            let _close = Close {
-                session: session.clone(),
-                id,
-            };
+            let _close = close;
             tokio::select! {r=up=>r,r=down=>r}
         }))
     }
 }
 struct Close {
+    reuse: Option<Return>,
     session: Arc<Session>,
     id: u32,
 }
@@ -300,7 +373,14 @@ impl Drop for Close {
         {
             let mut b = Vec::new();
             frame(&mut b, 3, self.id, &[]);
-            let _ = self.session.out.try_send(b);
+            if self.session.out.try_send(b).is_err() {
+                return;
+            }
+        }
+        if self.session.alive()
+            && let Some(reuse) = self.reuse.take()
+        {
+            reuse.recycle(self.session.clone())
         }
     }
 }
@@ -308,6 +388,35 @@ impl Drop for Close {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn idle_keeps_newest_only_and_prunes_closed() {
+        let now = Instant::now();
+        let old = now - Duration::from_secs(40);
+        let dummy = || {
+            Arc::new(Session {
+                _hold: tokio::sync::oneshot::channel().0,
+                alive: Arc::new(AtomicBool::new(true)),
+                peers: Default::default(),
+                next: AtomicU32::new(1),
+                out: mpsc::channel(1).0,
+            })
+        };
+        let recent = dummy();
+        let mut pool = Free {
+            idle: vec![(old, dummy()), (old, recent.clone())],
+            running: false,
+        };
+        let policy = Idle {
+            minimum: 1,
+            ..Default::default()
+        };
+        pool.expire(policy, now);
+        assert_eq!(pool.idle.len(), 1);
+        assert!(Arc::ptr_eq(&pool.idle[0].1, &recent));
+        recent.alive.store(false, Ordering::Release);
+        pool.expire(policy, now);
+        assert!(pool.idle.is_empty());
+    }
     #[test]
     fn padding_limits() {
         assert!(Scheme::parse(b"stop=1000\n1=0-0").is_none());

@@ -47,7 +47,9 @@ impl ServerCertVerifier for Pin {
         if valid {
             Ok(ServerCertVerified::assertion())
         } else {
-            Err(Error::General("peer pin does not match".into()))
+            Err(Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ))
         }
     }
     fn verify_tls12_signature(

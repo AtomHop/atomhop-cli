@@ -22,6 +22,7 @@ default = ["cli"]
 cli = ["dep:clap"]
 
 [dependencies]
+hickory-proto = { version = "=0.25.2", default-features = false, features = ["std"] }
 anyhow = "1"
 base64 = "0.22"
 bytes = "1"

@@ -43,11 +43,14 @@ pub struct Node {
     pub kind: Protocol,
     pub addr: Target,
     pub family: Option<u8>,
+    pub tuning: super::tuning::Tuning,
     pub password: String,
     pub uuid: [u8; 16],
     pub tls: bool,
     pub sni: String,
     pub pin: Option<[u8; 32]>,
+    /// An importer warning only. Never an input to the TLS verifier.
+    pub ignored_skip_verify: bool,
     pub alpn: Vec<Vec<u8>>,
     pub udp: bool,
     pub ws: Option<Ws>,
@@ -107,7 +110,7 @@ pub(super) fn valid_name(s: &str) -> bool {
 }
 fn port_list(s: &str) -> Result<Vec<u16>> {
     let mut out = vec![];
-    for item in s.split(',') {
+    for item in s.split([',', '/']) {
         let (a, b) = item.split_once(['-', ':']).unwrap_or((item, item));
         let low: u16 = a.trim().parse().context("ports")?;
         let high: u16 = b.trim().parse().context("ports")?;
@@ -122,8 +125,19 @@ fn port_list(s: &str) -> Result<Vec<u16>> {
     Ok(out)
 }
 
+// These labels are display-only. Never fetch an icon or keep the labels in a profile.
+pub(super) const DISPLAY_FIELDS: &[&str] = &["custom-label", "description", "icon", "remark"];
+
 impl Node {
     pub fn parse(index: usize, v: &V) -> Result<Self> {
+        Self::parse_with_defaults(index, v, 3)
+    }
+    // Keep the defaults that generated each saved identity until it has been validated.
+    pub(crate) fn previous(v: &V, version: u8) -> Result<Self> {
+        Self::parse_with_defaults(1, v, version)
+    }
+    fn parse_with_defaults(index: usize, v: &V, version: u8) -> Result<Self> {
+        let legacy = version == 1;
         let map = v.as_mapping().context("node")?;
         let text = |key: &'static str| -> Result<&str> {
             if v[key].is_null() {
@@ -153,8 +167,6 @@ impl Node {
             "ech-opts",
             "ws-path",
             "ws-headers",
-            "up",
-            "down",
             "up-speed",
             "down-speed",
             "auth-str",
@@ -168,58 +180,90 @@ impl Node {
             "packet-addr",
             "udp-over-tcp",
             "disable-sni",
-            "idle-session-check-interval",
-            "idle-session-timeout",
-            "min-idle-session",
         ] {
             ensure!(!map.contains_key(field), "{field}");
         }
+        for field in DISPLAY_FIELDS {
+            if let Some(value) = map.get(*field) {
+                ensure!(value.is_string(), "display-metadata");
+            }
+        }
+        const OPTIONS: &[&str] = &[
+            "name",
+            "type",
+            "server",
+            "port",
+            "uuid",
+            "password",
+            "udp",
+            "tls",
+            "skip-cert-verify",
+            "sni",
+            "servername",
+            "alpn",
+            "fingerprint",
+            "client-fingerprint",
+            "network",
+            "ws-opts",
+            "flow",
+            "packet-encoding",
+            "reality-opts",
+            "alterId",
+            "alter-id",
+            "cipher",
+            "smux",
+            "obfs",
+            "obfs-password",
+            "ports",
+            "hop-interval",
+            "ip-version",
+            "tfo",
+            "mptcp",
+            "up",
+            "down",
+            "udp-mtu",
+            "idle-session-check-interval",
+            "idle-session-timeout",
+            "min-idle-session",
+            "disable-reuse",
+        ];
         ensure!(
-            allowed(
-                map,
-                &[
-                    "name",
-                    "type",
-                    "server",
-                    "port",
-                    "uuid",
-                    "password",
-                    "udp",
-                    "tls",
-                    "skip-cert-verify",
-                    "sni",
-                    "servername",
-                    "alpn",
-                    "fingerprint",
-                    "client-fingerprint",
-                    "network",
-                    "ws-opts",
-                    "flow",
-                    "packet-encoding",
-                    "reality-opts",
-                    "alterId",
-                    "alter-id",
-                    "cipher",
-                    "smux",
-                    "obfs",
-                    "obfs-password",
-                    "ports",
-                    "hop-interval",
-                    "ip-version",
-                    "tfo",
-                    "mptcp"
-                ]
-            ),
+            map.keys().all(|k| k
+                .as_str()
+                .is_some_and(|s| OPTIONS.contains(&s) || DISPLAY_FIELDS.contains(&s))),
             "unknown-option"
         );
         let hostname = text("server")?;
         ensure!(!hostname.is_empty(), "server");
-        let port = number(&v["port"]).filter(|&p| p > 0).context("port")?;
+        let ports = if !v["ports"].is_null() {
+            ensure!(kind == Protocol::Hysteria2, "ports");
+            port_list(text("ports")?)?
+        } else {
+            vec![]
+        };
+        ensure!(
+            v["hop-interval"].is_null() || !ports.is_empty(),
+            "hop-interval"
+        );
+        let port = if v["port"].is_null() && !ports.is_empty() {
+            ports[0]
+        } else {
+            number(&v["port"]).filter(|&p| p > 0).context("port")?
+        };
+        let (mut tuning, hop_interval) = super::tuning::Tuning::parse(kind, v)?;
         let addr = Target::new(hostname, port).context("server")?;
         let family = match text("ip-version")? {
             "" | "dual" => None,
             "ipv4" => Some(4),
             "ipv6" => Some(6),
+            "ipv4-prefer" => {
+                tuning.prefer = Some(4);
+                None
+            }
+            "ipv6-prefer" => {
+                tuning.prefer = Some(6);
+                None
+            }
             _ => bail!("ip-version"),
         };
         let (mut uuid, mut password) = ([0; 16], String::new());
@@ -245,17 +289,14 @@ impl Node {
         );
         let tls = option("tls", mandatory)?;
         ensure!(!mandatory || tls, "tls");
-        let udp = option("udp", true)?;
-        let sni = match (text("servername")?, text("sni")?) {
+        let udp = option("udp", legacy || kind == Protocol::Hysteria2)?;
+        let mut sni = match (text("servername")?, text("sni")?) {
             ("", "") => hostname,
             (s, "") | ("", s) => s,
             (a, b) if a == b => a,
             _ => bail!("sni"),
         }
         .to_owned();
-        if tls {
-            crate::tls::name(&sni).context("sni")?;
-        }
         let pin = match text("fingerprint")? {
             "" => None,
             s => Some(
@@ -266,10 +307,8 @@ impl Node {
                     .context("fingerprint")?,
             ),
         };
-        ensure!(
-            !option("skip-cert-verify", false)? || pin.is_some(),
-            "skip-cert-verify"
-        );
+        let skip_requested = option("skip-cert-verify", false)?;
+        ensure!(tls || !skip_requested, "skip-cert-verify");
         ensure!(tls || pin.is_none(), "fingerprint");
         for field in ["mptcp", "tfo"] {
             ensure!(!option(field, false)?, "{field}");
@@ -280,7 +319,7 @@ impl Node {
                 "smux"
             )
         }
-        let alpn = match &v["alpn"] {
+        let mut alpn = match &v["alpn"] {
             V::Null => vec![],
             V::Sequence(seq) => seq
                 .iter()
@@ -326,7 +365,47 @@ impl Node {
                         let val = val.as_str().context("ws-opts.headers")?;
                         http::HeaderName::from_bytes(k.as_bytes()).context("ws-opts.headers")?;
                         http::HeaderValue::from_str(val).context("ws-opts.headers")?;
-                        headers.insert(k.to_owned(), val.to_owned());
+                        // Host is case insensitive. Duplicate spellings must not choose
+                        // different destinations for the TLS and HTTP handshakes.
+                        let key = if !legacy && k.eq_ignore_ascii_case("host") {
+                            "Host"
+                        } else {
+                            k
+                        };
+                        ensure!(
+                            headers.insert(key.to_owned(), val.to_owned()).is_none(),
+                            "ws-opts.headers"
+                        );
+                    }
+                }
+                if tls && !legacy {
+                    if v["alpn"].is_null() {
+                        alpn.push(b"http/1.1".to_vec());
+                    }
+                    if let Some(host) = headers.get("Host") {
+                        if kind != Protocol::Trojan
+                            && text("servername")?.is_empty()
+                            && text("sni")?.is_empty()
+                        {
+                            // A Host header may include a port. TLS accepts the name alone.
+                            let authority = host
+                                .parse::<http::uri::Authority>()
+                                .context("ws-opts.headers.Host")?;
+                            ensure!(!host.contains('@'), "ws-opts.headers.Host");
+                            sni = authority.host().trim_matches(['[', ']']).to_owned();
+                        }
+                    } else {
+                        let host = if kind == Protocol::Trojan {
+                            &sni
+                        } else {
+                            &addr.host
+                        };
+                        let host = if host.contains(':') {
+                            format!("[{host}]")
+                        } else {
+                            host.clone()
+                        };
+                        headers.insert("Host".into(), host);
                     }
                 }
                 Some(Ws {
@@ -336,6 +415,12 @@ impl Node {
             }
             _ => bail!("network"),
         };
+        if tls {
+            crate::tls::name(&sni).context("sni")?;
+        }
+        if version >= 3 && kind == Protocol::Trojan && ws.is_none() && v["alpn"].is_null() {
+            alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        }
         let reality = if !v["reality-opts"].is_null() {
             ensure!(
                 kind == Protocol::Vless && tls && ws.is_none() && pin.is_none(),
@@ -379,19 +464,29 @@ impl Node {
             _ => bail!("flow"),
         };
         let xudp = match text("packet-encoding")? {
-            "" => vision,
+            "" => {
+                if legacy {
+                    vision
+                } else {
+                    kind == Protocol::Vless
+                }
+            }
             "xudp" if kind == Protocol::Vless => true,
             _ => bail!("packet-encoding"),
         };
         let cipher = match text("cipher")? {
             "" => "auto",
+            // Some exporters add these VMess defaults to VLESS rows.
+            "auto" if kind == Protocol::Vless => "auto",
             "auto" | "aes-128-gcm" if kind == Protocol::Vmess => text("cipher")?,
             _ => bail!("cipher"),
         }
         .to_string();
         for field in ["alterId", "alter-id"] {
             ensure!(
-                v[field].is_null() || kind == Protocol::Vmess && number(&v[field]) == Some(0),
+                v[field].is_null()
+                    || matches!(kind, Protocol::Vmess | Protocol::Vless)
+                        && number(&v[field]) == Some(0),
                 "alterId"
             );
         }
@@ -404,16 +499,6 @@ impl Node {
             }
             _ => bail!("obfs"),
         };
-        let ports = if !v["ports"].is_null() {
-            ensure!(kind == Protocol::Hysteria2, "ports");
-            port_list(text("ports")?)?
-        } else {
-            vec![]
-        };
-        ensure!(
-            v["hop-interval"].is_null() || !ports.is_empty(),
-            "hop-interval"
-        );
         ensure!(
             kind != Protocol::Hysteria2 || alpn.is_empty() || alpn == [b"h3".to_vec()],
             "alpn"
@@ -423,16 +508,9 @@ impl Node {
             kind != Protocol::Hysteria2 || http::HeaderValue::from_str(&password).is_ok(),
             "password"
         );
-        let hop_interval = if v["hop-interval"].is_null() {
-            30
-        } else {
-            number(&v["hop-interval"])
-                .filter(|&n| n >= 5)
-                .context("hop-interval")? as u64
-        };
         let client_hello = match text("client-fingerprint")? {
             "" => None,
-            "chrome" if reality.is_some() => Some("chrome".into()),
+            "chrome" if tls && kind != Protocol::Hysteria2 => Some("chrome".into()),
             _ => bail!("client-fingerprint"),
         };
         Ok(Self {
@@ -441,11 +519,13 @@ impl Node {
             kind,
             addr,
             family,
+            tuning,
             password,
             uuid,
             tls,
             sni,
             pin,
+            ignored_skip_verify: skip_requested && pin.is_none() && reality.is_none(),
             alpn,
             udp,
             ws,
@@ -458,5 +538,156 @@ impl Node {
             cipher,
             client_hello,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(kind: &str) -> V {
+        let mut v =
+            serde_yaml_ng::from_str::<V>("{name: demo, server: 127.0.0.1, port: 8443, tls: true}")
+                .unwrap();
+        v["type"] = kind.into();
+        if matches!(kind, "vless" | "vmess") {
+            v["uuid"] = "8c02caa2-bcd4-49bc-9e00-f0b939c65c2c".into();
+        } else {
+            v["password"] = "test".into();
+        }
+        v
+    }
+
+    #[test]
+    fn tcp_alpn_families_hopping_and_reuse() {
+        let mut v = row("trojan");
+        let n = Node::parse(1, &v).unwrap();
+        assert_eq!(n.alpn, [b"h2".to_vec(), b"http/1.1".to_vec()]);
+        v["alpn"] = V::Sequence(vec![]);
+        assert!(Node::parse(1, &v).unwrap().alpn.is_empty());
+        v["alpn"] = serde_yaml_ng::from_str("[custom]").unwrap();
+        for (text, family, pref) in [
+            ("ipv4", Some(4), None),
+            ("ipv6", Some(6), None),
+            ("ipv4-prefer", None, Some(4)),
+            ("ipv6-prefer", None, Some(6)),
+            ("dual", None, None),
+        ] {
+            v["server"] = "example.org".into();
+            v["ip-version"] = text.into();
+            let n = Node::parse(1, &v).unwrap();
+            assert_eq!((n.family, n.tuning.prefer), (family, pref));
+            assert_eq!(n.alpn, [b"custom".to_vec()]);
+        }
+        let mut v = row("hysteria2");
+        v.as_mapping_mut().unwrap().remove("port");
+        v["ports"] = "443/445-446".into();
+        v["hop-interval"] = "2-12".into();
+        v["up"] = 50.into();
+        v["down"] = "10 MBps".into();
+        v["udp-mtu"] = 1000.into();
+        let n = Node::parse(1, &v).unwrap();
+        assert_eq!(n.ports, [443, 445, 446]);
+        assert_eq!(n.addr.port, 443);
+        assert_eq!((n.hop_interval, n.tuning.hop_max), (5, Some(12)));
+        assert_eq!(
+            (n.tuning.up, n.tuning.down, n.tuning.udp_mtu),
+            (6250000, 10000000, 1000)
+        );
+        let mut v = row("anytls");
+        v["idle-session-check-interval"] = 5.into();
+        v["idle-session-timeout"] = 60.into();
+        v["min-idle-session"] = 3.into();
+        v["disable-reuse"] = true.into();
+        let policy = Node::parse(1, &v).unwrap().tuning.idle;
+        assert_eq!(
+            (
+                policy.check,
+                policy.timeout,
+                policy.minimum,
+                policy.disable_reuse
+            ),
+            (30, 60, 3, true)
+        );
+    }
+    #[test]
+    fn protocol_udp_defaults_and_overrides() {
+        for kind in ["anytls", "trojan", "vless", "vmess", "hy2", "hysteria2"] {
+            let mut n = row(kind);
+            let default = matches!(kind, "hy2" | "hysteria2");
+            assert_eq!(Node::parse(1, &n).unwrap().udp, default);
+            for (value, expected) in [
+                (V::Bool(true), true),
+                (V::Bool(false), false),
+                (V::Null, default),
+                ("0".into(), false),
+                ("on".into(), true),
+            ] {
+                n["udp"] = value;
+                let node = Node::parse(1, &n).unwrap();
+                assert_eq!(node.udp, expected);
+                assert_eq!(node.xudp, kind == "vless");
+            }
+            n["udp"] = "sometimes".into();
+            assert!(Node::parse(1, &n).is_err());
+        }
+        let mut n = row("vless");
+        n["udp"] = true.into();
+        assert!(Node::parse(1, &n).unwrap().xudp);
+        n["packet-encoding"] = "xudp".into();
+        assert!(Node::parse(1, &n).unwrap().xudp);
+        n["packet-encoding"] = "other".into();
+        assert!(Node::parse(1, &n).is_err());
+    }
+
+    #[test]
+    fn secure_websocket_names_and_protocols() {
+        for kind in ["vless", "vmess", "trojan"] {
+            let mut n = row(kind);
+            n["network"] = "ws".into();
+            let base = Node::parse(1, &n).unwrap();
+            assert_eq!(base.alpn, [b"http/1.1".to_vec()]);
+            assert_eq!(base.ws.unwrap().headers["Host"], "127.0.0.1");
+            n["ws-opts"]["headers"]["hOsT"] = "ws.example.test:8443".into();
+            let parsed = Node::parse(1, &n).unwrap();
+            assert_eq!(
+                parsed.sni,
+                if kind == "trojan" {
+                    "127.0.0.1"
+                } else {
+                    "ws.example.test"
+                }
+            );
+            assert_eq!(parsed.ws.unwrap().headers["Host"], "ws.example.test:8443");
+            n["servername"] = "tls.example.test".into();
+            n["alpn"] = V::Sequence(vec!["custom".into()]);
+            let explicit = Node::parse(1, &n).unwrap();
+            assert_eq!(explicit.sni, "tls.example.test");
+            assert_eq!(explicit.alpn, [b"custom".to_vec()]);
+            assert_eq!(explicit.ws.unwrap().headers["Host"], "ws.example.test:8443");
+            n["ws-opts"]["headers"]["Host"] = "other.test".into();
+            assert!(Node::parse(1, &n).is_err());
+            n["ws-opts"] = V::Null;
+            n["alpn"] = V::Sequence(vec![]);
+            let without = Node::parse(1, &n).unwrap();
+            assert!(without.alpn.is_empty());
+            assert_eq!(
+                without.ws.unwrap().headers["Host"],
+                if kind == "trojan" {
+                    "tls.example.test"
+                } else {
+                    "127.0.0.1"
+                }
+            );
+        }
+        let mut n = row("vless");
+        n["network"] = "ws".into();
+        n["ws-opts"]["headers"]["Host"] = "bad@ws.example.test".into();
+        assert!(Node::parse(1, &n).is_err());
+        n["ws-opts"]["headers"]["Host"] = "[2001:db8::1]:443".into();
+        assert_eq!(Node::parse(1, &n).unwrap().sni, "2001:db8::1");
+        n["tls"] = false.into();
+        let plain = Node::parse(1, &n).unwrap();
+        assert!(!plain.tls && plain.alpn.is_empty());
     }
 }

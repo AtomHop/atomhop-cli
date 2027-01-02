@@ -1,7 +1,7 @@
-name: Publish tested preview
+name: Publish tested release
 on:
   push:
-    tags: ["v*-alpha.*"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+", "v[0-9]+.[0-9]+.[0-9]+-alpha.[0-9]+"]
 permissions:
   actions: read
   contents: write
@@ -18,7 +18,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$ ]]
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-alpha\.[0-9]+)?$ ]]
           test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$GITHUB_SHA"
           mkdir artifacts
           verify_artifact() {
@@ -32,7 +32,9 @@ jobs:
           }
           verify_artifact linux.yml linux-x86_64-test "atomhop-$TAG-linux-x86_64.tar.gz"
           verify_artifact macos.yml macos-arm64-cli "atomhop-$TAG-macos-arm64.tar.gz"
-          gh release create "$TAG" --verify-tag --prerelease --title "AtomHop CLI $TAG" \
-            --notes "Standalone CLI for Linux x86-64 and Apple Silicon. Linux uses embedded eBPF on cgroup v2 for UID or cgroup routing. Only selected-app routing on macOS needs the official ProxyBridge CLI and system approval. The Mac preview is ad hoc signed and has no Apple notarization. See the quick start for installation and checksums." \
+          release_flags=(--verify-tag)
+          if [[ "$TAG" == *-alpha.* ]]; then release_flags+=(--prerelease); fi
+          gh release create "$TAG" "${release_flags[@]}" --title "AtomHop CLI $TAG" \
+            --notes "Standalone CLI for Linux x86-64 and Apple Silicon. Linux uses embedded eBPF on cgroup v2 for UID or cgroup routing. Only selected-app routing on macOS needs the official ProxyBridge CLI and system approval. The Mac executable is ad hoc signed and has no Apple notarization. See the quick start for installation and checksums." \
             "artifacts/atomhop-$TAG-linux-x86_64.tar.gz" "artifacts/atomhop-$TAG-linux-x86_64.tar.gz.sha256" \
             "artifacts/atomhop-$TAG-macos-arm64.tar.gz" "artifacts/atomhop-$TAG-macos-arm64.tar.gz.sha256"

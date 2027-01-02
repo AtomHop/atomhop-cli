@@ -2,7 +2,7 @@
 
 A native, TUN-free network layer for AI agents.
 
-[Shared engine](docs/workspace.md) · [Quick start](docs/quickstart.md) · [Linux operations](docs/linux.md) · [macOS preview](docs/macos.md) · [Compatibility](docs/compatibility.md) · [Linux results](docs/validation.md) · [Mac results](tests/macos/RESULTS.md)
+[Shared engine](https://github.com/AtomHop/atomhop-cli/blob/main/docs/workspace.md) · [Quick start](docs/quickstart.md) · [Linux operations](docs/linux.md) · [macOS preview](docs/macos.md) · [Compatibility](docs/compatibility.md) · [Linux results](docs/validation.md) · [Mac results](tests/macos/RESULTS.md)
 
 AtomHop routes network connections from a local HTTP CONNECT or SOCKS5 client. On Linux, it can also route TCP and UDP from selected UIDs or cgroups, including applications that ignore proxy environment variables. The CLI runs in the foreground. The same executable controls the running instance.
 
@@ -71,7 +71,17 @@ rules:
 
 With an imported profile, use `./atomhop run --overwrite ./exceptions.yaml`. Edit the same file and call `./atomhop reload` in another terminal. The reload must also verify a route. A failed reload leaves the previous configuration active. Empty the file and reload to remove the exceptions.
 
-The first matching rule wins. Use `DOMAIN`, `DOMAIN-SUFFIX`, `IP-CIDR` or `IP-CIDR6` with `DIRECT`, `PROXY` or `REJECT`. IP rules use an available destination address without a DNS lookup. `MATCH` and zero-length network prefixes are ignored with line numbers. Unmatched requests keep the original policy. See [Overwrite and VPN routing](docs/workspace.md#overwrite-and-vpn-routing) for limits and macOS behavior.
+DNS for proxy servers works automatically, including when WARP is off. Imports ignore all DNS settings. A failed or slow system lookup may send the server name to Cloudflare or Google over HTTPS. Use `dns.proxy-server-nameserver` in the local `--overwrite` file to replace this list for all routes. Remove the block to restore the defaults. You can save DNS on its own or alongside `rules`.
+
+~~~yaml
+dns:
+  proxy-server-nameserver:
+    - https://dns.google/dns-query
+~~~
+
+See [server DNS](docs/compatibility.md#automatic-server-dns) for privacy, limits and transport selection.
+
+The first matching rule wins. Use `DOMAIN`, `DOMAIN-SUFFIX`, `IP-CIDR` or `IP-CIDR6` with `DIRECT`, `PROXY` or `REJECT`. IP rules use an available destination address without a DNS lookup. `MATCH` and zero-length network prefixes are ignored with line numbers. Unmatched requests keep the original policy. See [Overwrite and VPN routing](https://github.com/AtomHop/atomhop-cli/blob/main/docs/workspace.md#overwrite-and-vpn-routing) for limits and macOS behavior.
 
 ## WARP
 
@@ -99,7 +109,7 @@ The acceptance flag also works on the foreground command. In auto mode a running
 
 ## Build
 
-Use Rust 1.90.0, Python 3 and Git. Cargo.lock pins the dependencies. Branch workflows build test artifacts. Preview tags publish the corresponding successful main builds. Linux needs a musl C compiler. On Apple Silicon use Xcode command line tools and `bash scripts/build-macos.sh`. Run the following on a Linux build host.
+Use Rust 1.90.0, Python 3 and Git. Cargo.lock pins the dependencies. Branch workflows build test artifacts. Release tags publish the corresponding successful main builds. Linux needs a musl C compiler. On Apple Silicon use Xcode command line tools and `bash scripts/build-macos.sh`. Run the following on a Linux build host.
 
 ```sh
 rustup target add x86_64-unknown-linux-musl

@@ -1,4 +1,5 @@
 mod anytls;
+mod dns;
 mod reality;
 mod trojan;
 mod udp;
@@ -201,9 +202,53 @@ impl<T> Cached<T> {
         now.saturating_duration_since(self.used) >= std::time::Duration::from_secs(120)
     }
 }
+/// Interleave families. Keep at most four concurrent handshakes, start the
+/// next on a hard failure, and cancel all losers before authenticating.
+async fn dial<T, F, Fut>(
+    addresses: Vec<std::net::SocketAddr>,
+    prefer: Option<u8>,
+    connect: F,
+) -> Result<T>
+where
+    F: Fn(std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+    use tokio::time::{Duration, Instant, sleep_until};
+    let mut seen = std::collections::HashSet::new();
+    let (mut a, mut b): (std::collections::VecDeque<_>, _) = addresses
+        .into_iter()
+        .filter(|addr| seen.insert(*addr))
+        .partition(|addr| addr.is_ipv6() == (prefer == Some(6)));
+    let mut jobs = FuturesUnordered::new();
+    let mut delay = Instant::now();
+    let mut last = None;
+    let mut first = true;
+    while !a.is_empty() || !b.is_empty() || !jobs.is_empty() {
+        tokio::select! {
+            biased;
+            Some(result)=jobs.next(),if !jobs.is_empty()=>match result{
+                Ok(v)=>return Ok(v),
+                Err(e)=>{
+                    if last.as_ref().is_none_or(|v|crate::probe::failure_label(v)!="node_certificate"){last=Some(e)}
+                    delay=Instant::now();
+                }
+            },
+            _=sleep_until(delay),if jobs.len()<4 && (!a.is_empty() || !b.is_empty())=>{
+                let addr=a.pop_front().or_else(||b.pop_front()).unwrap();
+                jobs.push(connect(addr));
+                std::mem::swap(&mut a,&mut b);
+                delay=Instant::now()+Duration::from_millis(if first&&prefer.is_some(){300}else{150});
+                first=false;
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("no address for requested family")))
+}
 pub struct Gateway {
     pub cfg: Arc<Config>,
     pub warp: Arc<Warp>,
+    pub(crate) dns: dns::Resolver,
     any: Vec<anytls::Pool>,
     hy: Vec<Mutex<Option<Cached<hy2::Session>>>>,
 }
@@ -219,25 +264,38 @@ impl Gateway {
         Self {
             cfg,
             warp,
+            dns: Default::default(),
             any: (0..slots).map(|_| Default::default()).collect(),
             hy: (0..slots).map(|_| Mutex::new(None)).collect(),
         }
     }
     async fn entry(&self, n: &Node, via: bool) -> Result<BoxIo> {
-        let addrs = n.addr.resolve(n.family).await?;
-        if via {
-            let stack = self.warp.tunnel().await?;
-            Ok(Box::new(Attached {
-                io: stack.tcp(addrs[0]).await?,
-                _hold: stack,
-            }))
+        let stack = if via {
+            Some(self.warp.tunnel().await?)
         } else {
-            let socket = tokio::net::TcpStream::connect(&*addrs)
-                .await
-                .context("node TCP unavailable")?;
-            socket.set_nodelay(true)?;
-            Ok(Box::new(socket))
-        }
+            None
+        };
+        let addrs = self.node_addresses(n, stack.as_deref()).await?;
+        let result = dial(addrs, n.tuning.prefer, |addr| {
+            let stack = stack.clone();
+            async move {
+                let stream: BoxIo = if let Some(stack) = stack {
+                    Box::new(Attached {
+                        io: stack.tcp(addr).await?,
+                        _hold: stack,
+                    })
+                } else {
+                    let socket = tokio::net::TcpStream::connect(addr).await?;
+                    socket.set_nodelay(true)?;
+                    Box::new(socket)
+                };
+                Ok(stream)
+            }
+        })
+        .await
+        .context("node TCP unavailable");
+        self.dns.record(n, result.is_ok());
+        result
     }
     async fn base(
         &self,
@@ -265,25 +323,17 @@ impl Gateway {
     }
     async fn anytls(&self, path: Path, cold: bool, target: &Target, udp: bool) -> Result<BoxIo> {
         let pool = &self.any[path.slot()];
-        let mut idle = if cold {
-            None
-        } else {
-            Some(pool.session.lock().await)
-        };
-        let session = if let Some(s) = idle.as_ref().and_then(|v| v.as_ref()).filter(|s| s.alive())
-        {
-            s.clone()
-        } else {
-            let n = &self.cfg.nodes[path.index];
-            let io = self.base(n, path.warp, Default::default()).await?;
-            let s = anytls::Session::start(io, n, pool).await?;
-            if let Some(guard) = idle.as_mut() {
-                **guard = Some(s.clone());
+        let n = &self.cfg.nodes[path.index];
+        let policy = n.tuning.idle;
+        let reuse = (!cold && !policy.disable_reuse).then_some((pool, policy));
+        let session = match reuse.and_then(|(p, _)| p.take()) {
+            Some(s) => s,
+            None => {
+                let io = self.base(n, path.warp, Default::default()).await?;
+                anytls::Session::start(io, n, pool).await?
             }
-            s
         };
-        drop(idle);
-        session.open(target, udp).await
+        session.open(target, udp, reuse).await
     }
     async fn request(&self, n: &Node, via: bool, target: &Target, udp: bool) -> Result<BoxIo> {
         let read_direct = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -319,14 +369,37 @@ impl Gateway {
         {
             return Ok(c.get());
         }
-        let remote = n.addr.resolve(n.family).await?[0];
         let stack = if path.warp {
             Some(self.warp.tunnel().await?)
         } else {
             None
         };
-        let pipe = hy2::ports::channel(n, remote, stack).await?;
-        let session = hy2::Session::connect(n, remote, pipe, path.warp).await?;
+        let addresses = self.node_addresses(n, stack.as_deref()).await?;
+        let result = dial(addresses, n.tuning.prefer, |remote| {
+            let stack = stack.clone();
+            async move {
+                let pipe = hy2::ports::channel(n, remote, stack)
+                    .await
+                    .context("node UDP unavailable")?;
+                hy2::Session::handshake(n, remote, pipe, path.warp).await
+            }
+        })
+        .await;
+        match &result {
+            Ok(_) => self.dns.record(n, true),
+            Err(e)
+                if matches!(
+                    e.to_string().as_str(),
+                    "node UDP unavailable"
+                        | "Hysteria QUIC timeout"
+                        | "Hysteria QUIC connection failure"
+                ) =>
+            {
+                self.dns.record(n, false)
+            }
+            _ => {}
+        }
+        let session = hy2::Session::authenticate(n, result?, path.warp).await?;
         if let Some(s) = slot.as_mut() {
             **s = Some(Cached {
                 value: session.clone(),
