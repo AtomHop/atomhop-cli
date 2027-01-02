@@ -1,6 +1,9 @@
 //! One socket owner per authenticated tunnel. Nothing here creates a host
 //! interface, changes a route, or accepts unsolicited inbound connections.
-use super::{enroll::Device, masque::Session};
+use super::{
+    enroll::Device,
+    masque::{PortRace, Session},
+};
 use crate::datagram::{Datagram, Peer};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
@@ -31,24 +34,6 @@ enum Link {
     Tcp(super::h2::H2),
 }
 impl Link {
-    async fn open(d: &Device, transport: super::Transport) -> Result<Self> {
-        use super::Transport::*;
-        match transport {
-            H2 => return Ok(Self::Tcp(super::h2::H2::connect(d).await?)),
-            H3 => return Ok(Self::Quic(Session::connect(d).await?)),
-            Auto => {}
-        }
-        let udp = Session::connect(d);
-        let tcp = async {
-            tokio::time::sleep(Duration::from_millis(450)).await;
-            super::h2::H2::connect(d).await
-        };
-        tokio::pin!(tcp, udp);
-        tokio::select! {
-            quic=&mut udp=>match quic{Ok(link)=>Ok(Self::Quic(link)),Err(_)=>Ok(Self::Tcp(tcp.await?))},
-            http=&mut tcp=>match http{Ok(link)=>Ok(Self::Tcp(link)),Err(_)=>Ok(Self::Quic(udp.await?))},
-        }
-    }
     fn send(&self, data: &[u8]) -> Result<()> {
         match self {
             Self::Quic(q) => q.send(data),
@@ -117,30 +102,78 @@ pub struct Stack {
     pub port: u16,
     commands: mpsc::Sender<Open>,
 }
+// A CONNECT response alone does not prove the IP path. Keep both
+// candidates in flight until one completes its independent data check.
+// An immediate failure also releases the fallback before its timer.
+async fn race_ready<T>(
+    primary: impl Future<Output = Result<T>>,
+    backup: impl Future<Output = Result<T>>,
+    delay: impl Future<Output = ()>,
+) -> Result<T> {
+    tokio::pin!(primary, backup);
+    tokio::select! {
+        biased;
+        first = &mut primary => return match first {
+            Ok(value) => Ok(value),
+            Err(_) => backup.await,
+        },
+        _ = delay => {}
+    }
+    tokio::select! {
+        first = &mut primary => match first {
+            Ok(value) => Ok(value),
+            Err(_) => backup.await,
+        },
+        other = &mut backup => match other {
+            Ok(value) => Ok(value),
+            Err(_) => primary.await,
+        }
+    }
+}
+
 impl Stack {
     pub async fn connect(d: &Device, transport: super::Transport) -> Result<Self> {
-        let initial = tokio::time::timeout(Duration::from_secs(10), Link::open(d, transport))
-            .await
-            .context("WARP tunnel timeout")??;
-        let fallback = match &initial {
-            Link::Quic(_) => super::Transport::H2,
-            Link::Tcp(_) => super::Transport::H3,
-        };
-        if let Some(stack) = Self::attach(d, initial).await? {
-            return Ok(stack);
-        }
-        // A successful CONNECT response alone is insufficient. Some networks
-        // pass the control stream but drop all IP packets immediately after.
-        if transport == super::Transport::Auto
-            && let Ok(Ok(other)) =
-                tokio::time::timeout(Duration::from_secs(7), Link::open(d, fallback)).await
-            && let Some(stack) = Self::attach(d, other).await?
-        {
-            return Ok(stack);
-        }
-        bail!("WARP transport connected, data path unavailable")
+        Self::connect_preferred(d, transport, None).await
     }
-    async fn attach(d: &Device, session: Link) -> Result<Option<Self>> {
+
+    pub(crate) async fn connect_preferred(
+        d: &Device,
+        transport: super::Transport,
+        preferred: Option<u16>,
+    ) -> Result<Self> {
+        use super::Transport::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let race = PortRace::default();
+        let data_failure = AtomicBool::new(false);
+        let check = |link| async {
+            let result = Self::attach(d, link).await;
+            if result.is_err() {
+                data_failure.store(true, Ordering::Relaxed);
+            }
+            result
+        };
+        let quic = race.connect(d, preferred, |session| check(Link::Quic(session)));
+        let tcp = async { check(Link::Tcp(super::h2::H2::connect(d).await?)).await };
+        let connect = async {
+            match transport {
+                H3 => quic.await,
+                H2 => tcp.await,
+                Auto => race_ready(quic, tcp, race.wait(1)).await,
+            }
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(10), connect).await;
+        // A later silent handshake must not hide an observed data-path
+        // failure. Never discard a subsequent verified winner.
+        match outcome {
+            Ok(Ok(stack)) => Ok(stack),
+            _ if data_failure.load(Ordering::Relaxed) => {
+                bail!("WARP transport connected, data path unavailable")
+            }
+            other => other.context("WARP tunnel timeout")?,
+        }
+    }
+    async fn attach(d: &Device, session: Link) -> Result<Self> {
         let stack = Self::spawn(d, session)?;
         let ready = stack.check().await;
         if crate::probe::diagnostic_enabled() {
@@ -149,7 +182,8 @@ impl Stack {
                 stack.transport, stack.port
             );
         }
-        Ok(ready.then_some(stack))
+        ensure!(ready, "WARP transport connected, data path unavailable");
+        Ok(stack)
     }
     pub async fn check(&self) -> bool {
         #[cfg(test)]
@@ -490,5 +524,59 @@ impl Net {
         } else {
             Poll::Pending
         }
+    }
+}
+
+#[cfg(test)]
+mod race_tests {
+    use super::race_ready;
+    use anyhow::{Result, bail};
+    use std::{future::pending, time::Duration};
+    use tokio::time::{sleep, timeout};
+
+    async fn failed() -> Result<u8> {
+        bail!("no validated data path")
+    }
+
+    #[tokio::test]
+    async fn primary_head_start_and_immediate_failure() {
+        let delay = Duration::from_secs(30);
+        let primary = race_ready(
+            async { Ok(1) },
+            async { panic!("unexpected fallback") },
+            sleep(delay),
+        );
+        assert_eq!(primary.await.unwrap(), 1);
+        let fast = race_ready(failed(), async { Ok(2) }, sleep(delay));
+        assert_eq!(
+            timeout(Duration::from_millis(250), fast)
+                .await
+                .unwrap()
+                .unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_or_unusable_handshake_does_not_block_data_proof() {
+        let short = Duration::from_millis(5);
+        let second = race_ready(pending(), async { Ok(2) }, sleep(short));
+        assert_eq!(
+            timeout(Duration::from_secs(1), second)
+                .await
+                .unwrap()
+                .unwrap(),
+            2
+        );
+        let first = race_ready(
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(1)
+            },
+            failed(),
+            sleep(short),
+        );
+        assert_eq!(first.await.unwrap(), 1);
+        assert!(race_ready(failed(), failed(), sleep(short)).await.is_err());
     }
 }

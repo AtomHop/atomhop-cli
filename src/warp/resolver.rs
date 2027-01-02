@@ -67,7 +67,7 @@ fn query(name: &str, kind: RecordType) -> Result<Message> {
         .add_query(Query::query(Name::from_ascii(format!("{name}."))?, kind));
     Ok(msg)
 }
-fn answer(q: &Message, body: &[u8]) -> Result<Answer> {
+pub(super) fn answer(q: &Message, body: &[u8]) -> Result<Answer> {
     ensure!(body.len() <= LIMIT, "oversized DNS response");
     let reply = Message::from_vec(body)?;
     ensure!(

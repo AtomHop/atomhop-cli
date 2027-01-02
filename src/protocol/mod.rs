@@ -1,5 +1,6 @@
 mod anytls;
 mod dns;
+pub(crate) use dns::ProbeSetup;
 mod reality;
 mod trojan;
 mod udp;
@@ -103,10 +104,26 @@ impl Path {
     }
 }
 
+#[derive(Default)]
+struct TunnelSlot {
+    epoch: u64,
+    // A hint for reattaching on the same network, never a route decision.
+    last_quic: Option<(u64, u16)>,
+    active: Option<(u64, Arc<Stack>)>,
+    retry: Option<(u64, tokio::time::Instant)>,
+}
+
+impl TunnelSlot {
+    fn cooling(&self, revision: u64) -> bool {
+        self.retry
+            .is_some_and(|(network, at)| network == revision && tokio::time::Instant::now() < at)
+    }
+}
+
 pub struct Warp {
     pub transport: crate::warp::Transport,
     device: tokio::sync::RwLock<Option<Arc<Device>>>,
-    stack: Mutex<Option<(u64, Arc<Stack>)>>,
+    stack: Mutex<TunnelSlot>,
     revision: watch::Sender<u64>,
 }
 impl Warp {
@@ -114,7 +131,7 @@ impl Warp {
         Self {
             transport: Default::default(),
             device: tokio::sync::RwLock::new(device.map(Arc::new)),
-            stack: Mutex::new(None),
+            stack: Mutex::default(),
             revision: watch::Sender::new(0),
         }
     }
@@ -132,11 +149,26 @@ impl Warp {
         // established on a previous network. Borrowed streams own their Arc.
         self.revision.send_modify(|n| *n = n.wrapping_add(1));
         if let Ok(mut stack) = self.stack.try_lock() {
-            *stack = None;
+            stack.active = None;
+            stack.last_quic = None;
+            stack.retry = None;
+        }
+    }
+    pub(super) fn tunnel_epoch(&self) -> u64 {
+        // A DNS lookup must not queue behind a negotiation just to
+        // choose its start delay. An old or closed tunnel is cold.
+        let Ok(slot) = self.stack.try_lock() else {
+            return 0;
+        };
+        match &slot.active {
+            Some((network, stack)) if *network == *self.revision.borrow() && stack.alive() => {
+                slot.epoch
+            }
+            _ => 0,
         }
     }
     pub async fn diagnose(&self) {
-        let active = self.stack.lock().await.clone();
+        let active = self.stack.lock().await.active.clone();
         if let Some((_, session)) = active {
             let usable = session.check().await;
             eprintln!(
@@ -149,10 +181,11 @@ impl Warp {
     pub async fn discard(&self, expected: &Arc<Stack>) {
         let mut current = self.stack.lock().await;
         if current
+            .active
             .as_ref()
             .is_some_and(|(_, s)| Arc::ptr_eq(s, expected))
         {
-            *current = None;
+            current.active = None;
         }
     }
     pub async fn tunnel(&self) -> Result<Arc<Stack>> {
@@ -160,25 +193,46 @@ impl Warp {
         let revision = *changes.borrow();
         let mut stack = self.stack.lock().await;
         ensure!(*changes.borrow() == revision, "network changed");
-        if let Some((version, s)) = &*stack
+        if let Some((version, s)) = &stack.active
             && revision == *version
             && s.alive()
         {
             return Ok(s.clone());
         }
+        // A queue of lookups behind a failed negotiation shares its
+        // failure instead of starting another ten-second attempt per waiter.
+        ensure!(!stack.cooling(revision), "WARP tunnel cooling down");
         let device = self
             .device
             .read()
             .await
             .clone()
             .context("WARP identity unavailable")?;
+        let hint = stack
+            .last_quic
+            .filter(|(network, _)| *network == revision)
+            .map(|(_, port)| port);
         let s = tokio::select! {
             biased;
             _ = changes.changed() => bail!("network changed"),
-            ready = Stack::connect(&device, self.transport) => Arc::new(ready?),
+            ready = Box::pin(Stack::connect_preferred(&device, self.transport, hint)) => ready,
         };
         ensure!(*changes.borrow() == revision, "network changed");
-        *stack = Some((revision, s.clone()));
+        let s = match s {
+            Ok(stack) => Arc::new(stack),
+            Err(e) => {
+                stack.last_quic = None;
+                stack.retry = Some((
+                    revision,
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+                ));
+                return Err(e);
+            }
+        };
+        stack.retry = None;
+        stack.last_quic = (s.transport == "h3").then_some((revision, s.port));
+        stack.active = Some((revision, s.clone()));
+        stack.epoch = stack.epoch.wrapping_add(1).max(1);
         Ok(s)
     }
 }
@@ -450,3 +504,41 @@ impl Gateway {
 
 #[cfg(test)]
 mod interop;
+
+#[cfg(test)]
+mod tunnel_tests {
+    use super::*;
+    use tokio::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn cold_failure_is_shared_until_deadline_or_network_change() {
+        let warp = Warp::new(None);
+        let revision = *warp.watch_network().borrow();
+        let mut slot = warp.stack.lock().await;
+        slot.retry = Some((revision, Instant::now() + Duration::from_secs(10)));
+        assert!(slot.cooling(revision));
+        assert!(!slot.cooling(revision + 1));
+        drop(slot);
+        let (a, b) = tokio::join!(warp.tunnel(), warp.tunnel());
+        for r in [a, b] {
+            assert_eq!(r.err().unwrap().to_string(), "WARP tunnel cooling down");
+        }
+        warp.reset_network();
+        assert_eq!(
+            warp.tunnel().await.err().unwrap().to_string(),
+            "WARP identity unavailable"
+        );
+        let mut slot = warp.stack.lock().await;
+        slot.retry = Some((revision, Instant::now()));
+        assert!(!slot.cooling(revision));
+        slot.epoch = 1;
+        slot.last_quic = Some((revision + 1, 8443));
+        assert_eq!(warp.tunnel_epoch(), 0);
+        drop(slot);
+        assert_eq!(warp.tunnel_epoch(), 0);
+        warp.reset_network();
+        let slot = warp.stack.lock().await;
+        assert_eq!(slot.epoch, 1);
+        assert!(slot.last_quic.is_none());
+    }
+}

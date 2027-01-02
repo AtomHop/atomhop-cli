@@ -1,9 +1,9 @@
 //! Per-round probe scheduling. Keep the sixth slot available for a health
 //! check even when secondary targets or late batches take a long time.
-use super::{Decision, Gateway};
+use super::{Config, Decision, Gateway};
 use crate::{
     probe,
-    protocol::Path,
+    protocol::{Path, ProbeSetup},
     selection::{FANOUT, Sample, TIMEOUT},
     target::Target,
 };
@@ -22,6 +22,36 @@ use tokio::{
 };
 
 const MAX_GAP: Duration = Duration::from_secs(30);
+
+/// Give each protocol a chance in the first wave of its ingress. Only change
+/// dispatch order, never the member set, persisted preference or tie break.
+pub(super) fn startup_order(cfg: &Config, paths: &mut Vec<Path>) {
+    if paths.len() <= FANOUT {
+        return;
+    }
+    let warp = paths[0].warp;
+    let mut seen = std::collections::HashSet::new();
+    let mut first = Vec::with_capacity(FANOUT);
+    paths.retain(|p| {
+        if p.warp == warp && first.len() < FANOUT && seen.insert(cfg.nodes[p.index].kind) {
+            first.push(*p);
+            false
+        } else {
+            true
+        }
+    });
+    // Keep a slot for an eligible server that can start without DNS.
+    // If the wave already has one, preserve the original dispatch order.
+    let literal = |p: &Path| p.warp == warp && cfg.nodes[p.index].addr.ip().is_some();
+    let spare = FANOUT - first.len();
+    if spare > 0
+        && !first.iter().chain(paths.iter().take(spare)).any(literal)
+        && let Some(index) = paths.iter().position(literal)
+    {
+        paths[spare - 1..=index].rotate_right(1);
+    }
+    paths.splice(..0, first);
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Timed {
@@ -91,6 +121,7 @@ pub(super) struct Probes {
     gateway: Arc<Gateway>,
     active: Option<Path>,
     slots: Arc<Semaphore>,
+    setup: ProbeSetup,
     pending: Mutex<[Option<Pending>; 2]>,
 }
 
@@ -100,6 +131,7 @@ impl Probes {
             gateway,
             active,
             slots,
+            setup: ProbeSetup::default(),
             pending: Mutex::new([None, None]),
         })
     }
@@ -124,7 +156,29 @@ impl Probes {
         job.await
     }
     pub async fn measure(&self, p: Path) -> Option<Sample> {
-        self.read(p).await.best().map(|v| v.score)
+        if self.active.is_some() {
+            return self.read(p).await.best().map(|v| v.score);
+        }
+        // One permit covers setup and both sites. A slow resolver must not
+        // consume the HTTPS budget or run an unbounded background task.
+        let g = &self.gateway;
+        if !(0..probe::HOSTS.len()).any(|site| allowed(g, p, site)) {
+            return None;
+        }
+        let _slot = self.slots.acquire().await.ok()?;
+        g.with_probe_addresses(&self.setup, p, async {
+            for site in 0..probe::HOSTS.len() {
+                if allowed(g, p, site)
+                    && let Some(t) = timed_request(g, p, site).await
+                {
+                    return Some(t.score);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn read(&self, path: Path) -> Reading {
@@ -208,15 +262,27 @@ impl Probes {
 }
 
 async fn request(g: Arc<Gateway>, slots: Arc<Semaphore>, p: Path, site: usize) -> Option<Timed> {
-    let target = Target::new(probe::HOSTS[site], 443).ok()?;
-    match g.cfg.decide(&target) {
-        Decision::Group => {}
-        Decision::Fixed(i) if i == p.index => {}
-        _ => return None,
+    if !allowed(&g, p, site) {
+        return None;
     }
     let _slot = slots.acquire().await.ok()?;
+    timed_request(&g, p, site).await
+}
+
+fn allowed(g: &Gateway, p: Path, site: usize) -> bool {
+    let Ok(target) = Target::new(probe::HOSTS[site], 443) else {
+        return false;
+    };
+    match g.cfg.decide(&target) {
+        Decision::Group => true,
+        Decision::Fixed(i) => i == p.index,
+        _ => false,
+    }
+}
+
+async fn timed_request(g: &Gateway, p: Path, site: usize) -> Option<Timed> {
     let start = Instant::now();
-    let result = timeout(TIMEOUT, probe::via(&g, p, site, false)).await;
+    let result = timeout(TIMEOUT, probe::via(g, p, site, false)).await;
     let elapsed = start.elapsed();
     if probe::diagnostic_enabled() {
         let status = match &result {
@@ -257,6 +323,95 @@ mod tests {
             main: x.map(|ms| stamp(0, ms)),
             alternate: y.map(|ms| stamp(1, ms)),
         }
+    }
+
+    fn pool() -> Config {
+        let mut yaml = String::from("proxies:\n");
+        for i in 0..12 {
+            yaml.push_str(&format!(
+                "  - {{name: s{i}, type: trojan, server: 127.0.0.1, port: 443, password: demo}}\n"
+            ));
+        }
+        yaml.push_str("rules: [ 'MATCH,PROXY' ]");
+        let mut cfg = Config::parse(yaml.as_bytes()).unwrap();
+        use crate::config::Protocol;
+        for (i, kind) in [
+            (7, Protocol::Vless),
+            (8, Protocol::Anytls),
+            (9, Protocol::Vless),
+            (10, Protocol::Hysteria2),
+            (11, Protocol::Vmess),
+        ] {
+            cfg.nodes[i].kind = kind;
+        }
+        cfg
+    }
+
+    #[test]
+    fn first_wave_diversifies_only_eligible_paths_in_the_current_ingress() {
+        let cfg = pool();
+        let mut paths: Vec<_> = (0..12).filter(|&i| i != 7).map(Path::plain).collect();
+        paths.extend([Path::warp(10), Path::warp(0)]);
+        startup_order(&cfg, &mut paths);
+        let mut expected = [0, 8, 9, 10, 11, 1, 2, 3, 4, 5, 6]
+            .map(Path::plain)
+            .to_vec();
+        expected.extend([Path::warp(10), Path::warp(0)]);
+        assert_eq!(paths, expected);
+        startup_order(&cfg, &mut paths);
+        assert_eq!(paths, expected);
+        let mut via: Vec<_> = (0..12).map(Path::warp).collect();
+        startup_order(&cfg, &mut via);
+        assert_eq!(&via[..FANOUT], &[0, 7, 8, 10, 11, 1].map(Path::warp));
+        for mut small in [
+            vec![],
+            vec![Path::warp(2)],
+            vec![Path::plain(4), Path::plain(5), Path::plain(11)],
+        ] {
+            let original = small.clone();
+            startup_order(&cfg, &mut small);
+            assert_eq!(small, original);
+        }
+    }
+
+    #[test]
+    fn cold_start_can_bootstrap_dns_without_borrowing_another_route() {
+        let mut cfg = pool();
+        for n in &mut cfg.nodes {
+            n.addr = Target::new("shared.example.org", 443).unwrap();
+        }
+        cfg.nodes[5].addr = Target::new("192.0.2.5", 443).unwrap();
+        cfg.nodes[6].addr = Target::new("2001:db8::6", 443).unwrap();
+        let mut paths: Vec<_> = (0..12).filter(|&i| i != 5).map(Path::plain).collect();
+        paths.push(Path::warp(5));
+        startup_order(&cfg, &mut paths);
+        assert_eq!(&paths[..FANOUT], &[0, 7, 8, 10, 11, 6].map(Path::plain));
+        assert_eq!(&paths[FANOUT..11], &[1, 2, 3, 4, 9].map(Path::plain));
+        assert_eq!(paths.last(), Some(&Path::warp(5)));
+        paths.retain(|p| *p != Path::plain(6));
+        let original = paths.clone();
+        startup_order(&cfg, &mut paths);
+        assert_eq!(paths, original);
+        let mut single: Vec<_> = (0..7).map(Path::warp).collect();
+        single.remove(5);
+        single.push(Path::warp(5));
+        let original = single.clone();
+        startup_order(&cfg, &mut single);
+        assert_eq!(single, original);
+    }
+
+    #[tokio::test]
+    async fn startup_skips_disallowed_sites_before_taking_a_permit() {
+        let cfg = Config::parse(
+            br#"proxies:
+  - {name: s, type: trojan, server: example.org, port: 443, password: demo}
+rules: [ "DOMAIN,primary.test,DIRECT", "DOMAIN,secondary.test,REJECT", "MATCH,PROXY" ]"#,
+        )
+        .unwrap();
+        let g = Gateway::new(cfg.into(), Arc::new(crate::protocol::Warp::new(None)));
+        let probes = Probes::new(g.into(), None, Arc::new(Semaphore::new(0)));
+        let result = timeout(Duration::from_millis(100), probes.measure(Path::plain(0))).await;
+        assert!(matches!(result, Ok(None)));
     }
 
     #[test]

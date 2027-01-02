@@ -448,6 +448,7 @@ impl Running {
 
 // A round memoizes successes and failures, including across overlapping groups.
 // Verification is deliberately separate and always enters that group's port.
+#[derive(Clone)]
 struct Round {
     source: Sources,
     probes: Arc<measure::Probes>,
@@ -691,6 +692,9 @@ impl Cursor {
             priority.push(saved);
         }
         let mut paths = eligible(&v, r.warp);
+        if self.failed.is_none() {
+            measure::startup_order(&v.gateway.cfg, &mut paths);
+        }
         let n = paths.len();
         paths.rotate_left(self.offset % n);
         paths.retain(|p| !priority.contains(p) && Some(*p) != v.active);
@@ -699,21 +703,36 @@ impl Cursor {
             paths = priority
         }
         for batch in paths.chunks(FANOUT) {
-            let scores = r.batch(batch).await;
-            if route_source() != Some(r.source) {
-                return;
-            }
-            self.offset = (self.offset + batch.len()) % n;
-            for (p, s) in scores {
-                let reason = if self.failed.is_some() {
-                    "failover"
-                } else {
-                    "available"
-                };
-                if self.commit(r, app, &v, p, s, reason).await {
+            if self.failed.is_none() {
+                // Keep peers progressing while the listener confirms a
+                // winner. Dropping the set cancels outstanding measurements.
+                let mut jobs = tokio::task::JoinSet::new();
+                for &p in batch {
+                    let round = r.clone();
+                    jobs.spawn(async move { (p, round.sample(p).await) });
+                }
+                while let Some(result) = jobs.join_next().await {
+                    if route_source() != Some(r.source) {
+                        return;
+                    }
+                    if let Ok((p, Some(s))) = result
+                        && self.commit(r, app, &v, p, s, "available").await
+                    {
+                        return;
+                    }
+                }
+            } else {
+                let scores = r.batch(batch).await;
+                if route_source() != Some(r.source) {
                     return;
                 }
+                for (p, s) in scores {
+                    if self.commit(r, app, &v, p, s, "failover").await {
+                        return;
+                    }
+                }
             }
+            self.offset = (self.offset + batch.len()) % n;
         }
         let mut live = app.view.write().unwrap();
         if live.generation == v.generation {
@@ -795,7 +814,7 @@ async fn schedule(apps: Apps, mut changes: watch::Receiver<()>, history: History
                     id.clone(),
                     Round {
                         source,
-                        probes: measure::Probes::new(v.gateway, None, slots.clone()),
+                        probes: measure::Probes::new(v.gateway, v.active, slots.clone()),
                         slots: slots.clone(),
                         cache,
                         history: history.clone(),
@@ -1052,15 +1071,18 @@ mod tests {
         session.apply(&lib, &nodes);
         let mut cursor = Cursor::default();
         let slots = Arc::new(Semaphore::new(FANOUT));
-        let round = |seconds| Round {
-            source: route_source().unwrap(),
-            probes: measure::Probes::new(sys.current().gateway, None, slots.clone()),
-            slots: slots.clone(),
-            cache: Default::default(),
-            history: History::default(),
-            now: Duration::from_secs(seconds),
-            sweep: false,
-            warp: false,
+        let round = |seconds| {
+            let current = agent.current();
+            Round {
+                source: route_source().unwrap(),
+                probes: measure::Probes::new(current.gateway, current.active, slots.clone()),
+                slots: slots.clone(),
+                cache: Default::default(),
+                history: History::default(),
+                now: Duration::from_secs(seconds),
+                sweep: false,
+                warp: false,
+            }
         };
         let empty = HashSet::new();
         let r = round(0);
@@ -1078,7 +1100,22 @@ mod tests {
                 .await
         );
         assert!(agent.current().active.is_none());
-        cursor.check(&r, agent, &empty).await;
+        // A retired preference and a never-finishing second sample cannot
+        // delay the first available route. The listener still has to prove A.
+        state.save(&last_file(&agent.current()), &("retired", false))?;
+        let pending = Cell::default();
+        r.cache
+            .lock()
+            .unwrap()
+            .insert(Path::plain(1), pending.clone());
+        tokio::select! {
+            biased;
+            _ = pending.get_or_init(std::future::pending) => panic!("unexpected peer completion"),
+            result = timeout(TIMEOUT, Box::pin(cursor.check(&r, agent, &empty))) => result?,
+        }
+        assert_eq!(agent.current().active, Some(p));
+        assert_eq!(agent.current().reason, "available");
+        marker(ports[1], "trojan").await?;
         let mut elapsed = Vec::new();
         for turn in 0..30 {
             let start = Instant::now();
@@ -1137,7 +1174,6 @@ mod tests {
             let mut total = 0;
             for t in 1..=4 {
                 let mut r = round(t * 15);
-                r.probes = measure::Probes::new(agent.current().gateway, None, slots.clone());
                 let mut extra = HashSet::new();
                 if t == 4 {
                     r.sweep = true;
@@ -1154,8 +1190,7 @@ mod tests {
             let (cpu, peak) = usage();
             let begin = Instant::now();
             for t in [75, 90] {
-                let mut r = round(t);
-                r.probes = measure::Probes::new(agent.current().gateway, None, slots.clone());
+                let r = round(t);
                 r.cache
                     .lock()
                     .unwrap()

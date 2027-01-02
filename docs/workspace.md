@@ -94,6 +94,14 @@ data does not import any server definitions.
 
 ## Health and proof
 
+On startup each group tries its own last eligible route. Larger ordinary
+pools give each protocol an early slot. Where available, one eligible IP
+literal starts in the first wave to avoid waiting on DNS for every slot.
+The first working candidate can
+start listener verification while slower peers are still measuring. The
+[same bounded preparation](linux.md#selection) applies to the desktop
+engine. A result from another group cannot replace local listener proof.
+
 A single scheduler checks active routes every 15 seconds. At a minute boundary
 each group can retain two preferred alternatives. Six additional slots rotate
 through the oldest eligible paths across groups. One round shares results by

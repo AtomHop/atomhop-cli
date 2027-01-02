@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex as AsyncMutex, Semaphore},
+    sync::{Mutex as AsyncMutex, OnceCell, Semaphore},
     time::{Instant, sleep, timeout},
 };
 
@@ -30,14 +30,48 @@ const BUILTIN: [&str; 2] = [
 ];
 tokio::task_local! { static BOOTSTRAP: (); }
 
+// A cold candidate may use the same lookup for both sites, never for
+// listener verification, a sibling or another gateway generation.
+tokio::task_local! { static PREPARED: (Arc<Gateway>, usize, Vec<SocketAddr>); }
+
+const PREPARE_LIMIT: Duration = Duration::from_secs(6);
+
+// Coalesce a cold tunnel attempt, including a negative result. A new
+// selection pass gets a new attempt. Ordinary probes never wait on this cell.
+#[derive(Default)]
+pub(crate) struct ProbeSetup {
+    tunnel: OnceCell<Option<Arc<Stack>>>,
+}
+
 #[derive(Default)]
 struct State {
     cached: Option<Answer>,
     retry: Option<Instant>,
     failures: u8,
     transport: u8,
+    carrier: Option<Path>,
+    tunnel_epoch: u64,
 }
 impl State {
+    // A negative answer from a direct-only attempt should not hide the
+    // first verified carrier. Keep normal backoff for repeated misses
+    // on the same carrier. Positive answers still obey their original TTL.
+    fn observe_routes(&mut self, peer: Option<Path>, epoch: u64) {
+        if self.retry.is_some()
+            && ((peer.is_some() && peer != self.carrier)
+                || (epoch != 0 && epoch != self.tunnel_epoch))
+        {
+            self.retry = None;
+            self.failures = 0;
+        }
+        self.carrier = peer;
+        // A busy tunnel lock can briefly look cold. Forgetting the
+        // previous epoch then would release the same backoff twice.
+        if epoch != 0 {
+            self.tunnel_epoch = epoch;
+        }
+    }
+
     fn valid(&self) -> Option<&Answer> {
         self.cached.as_ref().filter(|a| Instant::now() < a.until)
     }
@@ -65,7 +99,25 @@ impl Default for Resolver {
     }
 }
 
+// The handle belongs to the original host, address family and gateway.
+// It can only signal a newly cached answer, never initiate a DNS request.
+pub(crate) struct DeferredLookup(Slot);
+impl DeferredLookup {
+    pub(crate) fn resolved(&self) -> bool {
+        self.0.try_lock().is_ok_and(|s| s.valid().is_some())
+    }
+}
+
 impl Resolver {
+    pub(crate) fn deferred(&self, node: &Node) -> Option<DeferredLookup> {
+        let key = (node.addr.host.trim_end_matches('.').to_owned(), node.family);
+        let slot = self.cache.lock().unwrap().get(&key)?.clone();
+        let failed = slot
+            .try_lock()
+            .is_ok_and(|s| s.retry.is_some() && s.valid().is_none());
+        failed.then_some(DeferredLookup(slot))
+    }
+
     pub(crate) fn configure(&mut self, policy: Arc<Overwrite>, guard: Guard) {
         self.guard = guard;
         self.policy = policy;
@@ -279,15 +331,21 @@ impl Gateway {
             routes.push(Via::Warp)
         }
         let endpoints = self.dns.endpoints();
+        let warm_tunnel = stack.is_some() || self.warp.tunnel_epoch() != 0;
         let mut jobs = FuturesUnordered::new();
         for (rank, via) in routes.into_iter().enumerate() {
             for (id, uri) in endpoints.iter().enumerate() {
                 jobs.push(async move {
-                    let delay = if matches!(via, Via::Warp) && stack.is_some() {
-                        id * 120
-                    } else {
-                        rank * 320 + id * 120
-                    };
+                    // A verified carrier should have time for the HTTPS
+                    // exchange even when the direct resolver is silent.
+                    let delay = id * 120
+                        + match via {
+                            Via::Direct => 0,
+                            Via::Peer(_) => 80,
+                            Via::Warp if stack.is_some() => 0,
+                            Via::Warp if warm_tunnel => 80 * rank,
+                            Via::Warp => 320 * rank,
+                        };
                     if delay > 0 {
                         sleep(Duration::from_millis(delay as u64)).await;
                     }
@@ -309,11 +367,65 @@ impl Gateway {
         }
         bail!("name resolution failed")
     }
+
+    /// Resolve the node and prepare the requested ingress before timing
+    /// the node connection, handshake and complete 204 response.
+    pub(crate) async fn with_probe_addresses<F: Future>(
+        self: &Arc<Self>,
+        setup: &ProbeSetup,
+        path: Path,
+        probe: F,
+    ) -> Result<F::Output> {
+        let n = self.node(path)?;
+        let started = Instant::now();
+        let prepared = timeout(PREPARE_LIMIT, async {
+            let stack = if path.warp {
+                let stack = setup
+                    .tunnel
+                    .get_or_init(|| async {
+                        timeout(Duration::from_secs(5), self.warp.tunnel())
+                            .await
+                            .ok()?
+                            .ok()
+                    })
+                    .await;
+                Some(stack.as_deref().context("ingress unavailable")?)
+            } else {
+                None
+            };
+            self.node_addresses(n, stack).await
+        })
+        .await;
+        if crate::probe::diagnostic_enabled() {
+            eprintln!(
+                "probe stage=prepare index={} ingress={} result={} elapsed_ms={}",
+                n.index,
+                path.ingress(),
+                match prepared {
+                    Ok(Ok(_)) => "ready",
+                    Ok(Err(_)) => "unavailable",
+                    Err(_) => "timeout",
+                },
+                started.elapsed().as_millis()
+            );
+        }
+        let addrs = prepared.context("node preparation timed out")??;
+        Ok(PREPARED.scope((self.clone(), n.index, addrs), probe).await)
+    }
+
     pub(super) async fn node_addresses(
         &self,
         n: &Node,
         stack: Option<&Stack>,
     ) -> Result<Vec<SocketAddr>> {
+        if BOOTSTRAP.try_with(|_| ()).is_err()
+            && let Ok(Some(addrs)) = PREPARED.try_with(|(gateway, index, addresses)| {
+                (std::ptr::eq(gateway.as_ref(), self) && *index == n.index)
+                    .then(|| addresses.clone())
+            })
+        {
+            return Ok(addrs);
+        }
         let host = n.addr.host.trim_end_matches('.');
         if n.addr.ip().is_some() || !resolver::fqdn(host) || !self.dns.allowed(&n.addr) {
             return n.addr.resolve(n.family).await;
@@ -335,11 +447,14 @@ impl Gateway {
             }
             state.cached = None;
         }
+        let peer = self.sibling(n);
+        let warp = self.cfg.warp != WarpMode::Off && self.warp.ready().await;
+        state.observe_routes(peer, if warp { self.warp.tunnel_epoch() } else { 0 });
         // A cold MASQUE negotiation can take longer than the fast direct
         // lookup. The outer probe or application deadline still wins.
-        let budget = if self.cfg.warp != WarpMode::Off && self.warp.ready().await {
+        let budget = if warp {
             Duration::from_millis(5300)
-        } else if self.sibling(n).is_some() {
+        } else if peer.is_some() {
             Duration::from_millis(3200)
         } else {
             Duration::from_millis(1450)
@@ -419,6 +534,124 @@ rules: [ "MATCH,PROXY" ]"#,
         .unwrap();
         Gateway::new(cfg.into(), Arc::new(Warp::new(None)))
     }
+    fn answer(ip: &str) -> Answer {
+        Answer {
+            ips: vec![ip.parse().unwrap()],
+            until: Instant::now() + Duration::from_secs(60),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_requires_a_new_unexpired_answer_in_the_same_gateway() {
+        let g = gateway();
+        let n = &g.cfg.nodes[0];
+        assert!(g.dns.deferred(n).is_none());
+        let slot = g.dns.slot(&n.addr.host, n.family);
+        slot.lock().await.retry_later();
+        let pending = g.dns.deferred(n).unwrap();
+        assert!(!pending.resolved());
+        let other = gateway();
+        other.dns.slot(&n.addr.host, n.family).lock().await.cached = Some(answer("1.1.1.1"));
+        g.dns.slot(&n.addr.host, Some(6)).lock().await.cached = Some(answer("8.8.8.8"));
+        assert!(!pending.resolved());
+        slot.lock().await.cached = Some(answer("9.9.9.9"));
+        assert!(pending.resolved());
+        assert!(g.dns.deferred(n).is_none());
+        slot.lock().await.cached.as_mut().unwrap().until = Instant::now();
+        assert!(!pending.resolved());
+    }
+
+    #[tokio::test]
+    async fn cold_lookup_has_a_separate_budget_and_a_scoped_answer() {
+        let g = Arc::new(gateway());
+        let other = gateway();
+        let n = &g.cfg.nodes[0];
+        let slot = g.dns.slot(&n.addr.host, None);
+        let mut held = slot.lock().await;
+        held.cached = Some(answer("8.8.8.8"));
+        other.dns.slot(&n.addr.host, None).lock().await.cached = Some(answer("1.1.1.1"));
+        let setup = ProbeSetup::default();
+        let start = Instant::now();
+        let delay = async {
+            sleep(crate::selection::TIMEOUT + Duration::from_millis(25)).await;
+            drop(held);
+        };
+        let attempt = g.with_probe_addresses(&setup, Path::plain(0), async {
+            assert!(start.elapsed() >= crate::selection::TIMEOUT);
+            slot.lock().await.cached = Some(answer("9.9.9.9"));
+            for _ in 0..2 {
+                assert_eq!(
+                    g.node_addresses(n, None).await.unwrap()[0].to_string(),
+                    "8.8.8.8:8443"
+                );
+            }
+            assert_eq!(
+                g.node_addresses(&g.cfg.nodes[2], None).await.unwrap()[0].to_string(),
+                "9.9.9.9:443"
+            );
+            assert_eq!(
+                other
+                    .node_addresses(&other.cfg.nodes[0], None)
+                    .await
+                    .unwrap()[0]
+                    .to_string(),
+                "1.1.1.1:8443"
+            );
+            let bootstrap = BOOTSTRAP
+                .scope((), g.node_addresses(n, None))
+                .await
+                .unwrap();
+            assert_eq!(bootstrap[0].to_string(), "9.9.9.9:8443");
+        });
+        let ((), result) = tokio::join!(delay, attempt);
+        result.unwrap();
+        assert_eq!(
+            g.node_addresses(n, None).await.unwrap()[0].to_string(),
+            "9.9.9.9:8443"
+        );
+        assert!(!setup.tunnel.initialized());
+    }
+
+    #[tokio::test]
+    async fn stalled_preparation_expires_without_running_the_probe() {
+        let g = Arc::new(gateway());
+        let slot = g.dns.slot(&g.cfg.nodes[0].addr.host, None);
+        let _held = slot.lock().await;
+        let setup = ProbeSetup::default();
+        let call = g.with_probe_addresses(&setup, Path::plain(0), async {
+            panic!("no probe without a prepared route");
+        });
+        let err = timeout(PREPARE_LIMIT + Duration::from_secs(2), call)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.to_string(), "node preparation timed out");
+    }
+
+    #[tokio::test]
+    async fn ingress_policy_and_tunnel_failure_are_scoped_to_a_pass() {
+        let g = Arc::new(gateway());
+        let setup = ProbeSetup::default();
+        assert!(
+            g.with_probe_addresses(&setup, Path::warp(0), async {})
+                .await
+                .is_err()
+        );
+        assert!(!setup.tunnel.initialized());
+        let mut auto = gateway();
+        Arc::get_mut(&mut auto.cfg).unwrap().warp = WarpMode::Auto;
+        let auto = Arc::new(auto);
+        for i in [0, 1, 2] {
+            assert!(
+                auto.with_probe_addresses(&setup, Path::warp(i), async {})
+                    .await
+                    .is_err()
+            );
+            assert!(matches!(setup.tunnel.get(), Some(None)));
+        }
+        assert!(!ProbeSetup::default().tunnel.initialized());
+    }
+
     #[test]
     fn replacement_and_protected_names() {
         let mut r = Resolver::default();
@@ -435,6 +668,44 @@ rules: [ "MATCH,PROXY" ]"#,
         }
         assert!(r.allowed(&Target::new("x.example.org", 443).unwrap()));
     }
+    #[test]
+    fn new_verified_carriers_release_only_their_first_negative_backoff() {
+        let mut state = State::default();
+        state.retry_later();
+        let initial = state.retry;
+        state.observe_routes(None, 0);
+        assert_eq!(state.retry, initial);
+        state.observe_routes(Some(Path::plain(1)), 0);
+        assert_eq!(state.retry, None);
+        assert_eq!(state.failures, 0);
+        state.retry_later();
+        state.observe_routes(Some(Path::plain(1)), 0);
+        assert!(state.retry.is_some());
+        state.observe_routes(Some(Path::plain(1)), 1);
+        assert_eq!(state.retry, None);
+        state.retry_later();
+        state.observe_routes(Some(Path::plain(1)), 1);
+        assert!(state.retry.is_some());
+        state.observe_routes(None, 0);
+        state.observe_routes(None, 1);
+        assert!(state.retry.is_some());
+        state.observe_routes(None, 2);
+        assert_eq!(state.retry, None);
+    }
+
+    #[test]
+    fn route_changes_never_extend_address_lifetime() {
+        let mut state = State::default();
+        let result = answer("1.1.1.1");
+        let expires = result.until;
+        state.cached = Some(result);
+        state.observe_routes(Some(Path::plain(2)), 1);
+        assert_eq!(state.valid().unwrap().until, expires);
+        state.cached.as_mut().unwrap().until = Instant::now();
+        state.observe_routes(None, 2);
+        assert!(state.valid().is_none());
+    }
+
     #[test]
     fn verified_peer_membership_and_off() {
         let mut g = gateway();

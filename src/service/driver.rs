@@ -1,7 +1,7 @@
 //! A single writer owns the route policy. Measurements only return samples.
 //! A selection is published after a separate, fresh request through the mixed
 //! listener verifies the exact path. Ordinary clients keep the old snapshot.
-use super::measure::{Probes, Scores};
+use super::measure::{Probes, Scores, startup_order};
 use super::{
     App, Arc, Config, Context, Duration, Mode, Path, Relaxed, Result, View, WarpMode, bail,
     control::{Command, Task},
@@ -224,7 +224,27 @@ impl Engine {
                 if ready.is_empty() {
                     for p in incoming.by_ref().take(FANOUT - jobs.len()) {
                         let probes = probes.clone();
-                        jobs.spawn(async move { (p, probes.measure(p).await) });
+                        let plain = Path::plain(p.index);
+                        let missed = if v.active.is_none()
+                            && p.warp
+                            && v.gateway.cfg.warp == WarpMode::Auto
+                            && v.mode.allows(plain)
+                        {
+                            v.gateway.dns.deferred(&v.gateway.cfg.nodes[p.index])
+                        } else {
+                            None
+                        };
+                        jobs.spawn(async move {
+                            let result = probes.measure(p).await;
+                            // A late tunnel can resolve the node even when
+                            // its WARP ingress fails. Give the ordinary path
+                            // one immediate probe on the new answer.
+                            if result.is_none() && missed.is_some_and(|m| m.resolved()) {
+                                (plain, probes.measure(plain).await)
+                            } else {
+                                (p, result)
+                            }
+                        });
                     }
                 }
                 if !ready.is_empty() {
@@ -286,11 +306,14 @@ impl Engine {
             if via && !v.gateway.warp.ready().await {
                 continue;
             }
-            let paths: Vec<_> = self
+            let mut paths: Vec<_> = self
                 .candidates(v, via)
                 .into_iter()
                 .filter(|p| Some(*p) != prefer)
                 .collect();
+            if v.active.is_none() {
+                startup_order(&v.gateway.cfg, &mut paths);
+            }
             if self.try_batch(v, paths, reason, true).await {
                 return true;
             }
@@ -706,7 +729,8 @@ pub(super) async fn background_warp(app: Arc<App>, consent: bool) {
         current.gateway.warp.clone()
     };
     let mut changes = warp.watch_network();
-    let mut delay = 15;
+    let mut enrollment_delay = 15;
+    let mut delay = 2;
     'manager: loop {
         if !warp.ready().await {
             // A first POST cannot succeed without a route. Do not write a
@@ -760,8 +784,8 @@ pub(super) async fn background_warp(app: Arc<App>, consent: bool) {
                     if !retry {
                         return;
                     }
-                    tokio::time::sleep(Duration::from_secs(delay)).await;
-                    delay = (delay * 2).min(900);
+                    tokio::time::sleep(Duration::from_secs(enrollment_delay)).await;
+                    enrollment_delay = (enrollment_delay * 2).min(900);
                     continue;
                 }
             }
@@ -775,7 +799,7 @@ pub(super) async fn background_warp(app: Arc<App>, consent: bool) {
         let retry = match warp.tunnel().await {
             Ok(s) => {
                 app.view.write().unwrap().warp_status = "tunnel_ready";
-                delay = 15;
+                delay = 2;
                 let mut misses = 0;
                 while s.alive() {
                     tokio::select! {
@@ -799,12 +823,12 @@ pub(super) async fn background_warp(app: Arc<App>, consent: bool) {
             Err(_) => "tunnel_retry",
         };
         if changes.has_changed().unwrap_or(false) {
-            delay = 15;
+            delay = 2;
             continue;
         }
         app.view.write().unwrap().warp_status = retry;
         tokio::select! {
-            _ = changes.changed() => delay = 15,
+            _ = changes.changed() => delay = 2,
             _ = tokio::time::sleep(Duration::from_secs(delay)) => delay = (delay * 2).min(300),
         }
     }

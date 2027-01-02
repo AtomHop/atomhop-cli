@@ -4,9 +4,17 @@ use super::enroll::Device;
 use crate::tls::{self, Pin};
 use anyhow::{Context, Result, ensure};
 use bytes::{Bytes, BytesMut};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use quinn::{Connection, Endpoint, EndpointConfig, VarInt};
 use rustls::pki_types::PrivatePkcs8KeyDer;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 pub struct Session {
     pub conn: Connection,
@@ -57,36 +65,93 @@ impl Drop for Driver {
     }
 }
 
-impl Session {
-    pub async fn connect(device: &Device) -> Result<Self> {
-        #[cfg(test)]
-        if let Some(addr) = super::stack::lab::ENDPOINT.get() {
-            return Self::dial(device, addr.port()).await;
+// Give the default port a head start. Even the final candidate starts
+// within the cold resolver budget. Only a validated path wins.
+const PORTS: [u16; 7] = [443, 8443, 500, 4500, 4443, 1701, 8095];
+// Give a completed QUIC handshake time for CONNECT-IP. A silent
+// network still gets the whole fallback list within 2.1 seconds.
+const CONNECT_GRACE: Duration = Duration::from_millis(800);
+const MAX_PROOF_GRACE: Duration = Duration::from_millis(450);
+fn launch_delay(index: usize) -> Duration {
+    match index {
+        0 => Duration::ZERO,
+        _ => Duration::from_millis(450 + 330 * (index as u64 - 1)),
+    }
+}
+
+fn ports(preferred: Option<u16>) -> [u16; PORTS.len()] {
+    let mut order = PORTS;
+    if let Some(index) = order.iter().position(|&port| Some(port) == preferred) {
+        order[..=index].rotate_right(1);
+    }
+    order
+}
+
+/// Shared only for one negotiation. Hold speculative dials briefly when
+/// QUIC is already authenticated. A silent network still uses the full
+/// schedule, and a stalled CONNECT-IP cannot block the other attempts.
+#[derive(Default)]
+pub(super) struct PortRace {
+    authenticated: AtomicBool,
+    proof_until: OnceLock<tokio::time::Instant>,
+}
+
+impl PortRace {
+    fn proving(&self, rtt: Duration) {
+        // Give the first accepted session time for an IP round trip.
+        // A second session cannot move the deadline or serialise attempts.
+        self.proof_until.get_or_init(|| {
+            tokio::time::Instant::now() + rtt.saturating_mul(2).min(MAX_PROOF_GRACE)
+        });
+    }
+
+    pub(super) async fn wait(&self, index: usize) {
+        if index == 0 {
+            return;
         }
-        // Only ports documented for Cloudflare's UDP MASQUE service.
-        use futures_util::{StreamExt, stream::FuturesUnordered};
+        let at = tokio::time::Instant::now() + launch_delay(index);
+        tokio::time::sleep_until(at).await;
+        if self.authenticated.load(Ordering::Relaxed) {
+            let checkpoint = at + CONNECT_GRACE;
+            tokio::time::sleep_until(checkpoint).await;
+            if let Some(&deadline) = self.proof_until.get()
+                && deadline > tokio::time::Instant::now()
+            {
+                tokio::time::sleep_until(deadline.min(checkpoint + MAX_PROOF_GRACE)).await;
+            }
+        }
+    }
+
+    async fn first_ready<T, F: Future<Output = Result<T>>>(
+        &self,
+        preferred: Option<u16>,
+        try_port: impl Fn(u16) -> F,
+    ) -> Result<T> {
         let mut attempts = FuturesUnordered::new();
-        for (i, port) in [443u16, 8443, 500, 4500, 4443, 1701, 8095]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, port) in ports(preferred).into_iter().enumerate() {
+            let run = &try_port;
             attempts.push(async move {
-                if i > 0 {
-                    tokio::time::sleep(Duration::from_millis(1150 * i as u64)).await;
-                }
-                Self::dial(device, port).await
+                self.wait(i).await;
+                run(port).await
             });
         }
         let mut failure = None;
         while let Some(result) = attempts.next().await {
             match result {
-                Ok(session) => return Ok(session),
+                Ok(value) => return Ok(value),
                 Err(e) => failure = Some(e),
             }
         }
         Err(failure.context("no MASQUE endpoint")?)
     }
-    async fn dial(device: &Device, port: u16) -> Result<Self> {
+
+    pub(super) async fn connect<T, F: Future<Output = Result<T>>>(
+        &self,
+        device: &Device,
+        preferred: Option<u16>,
+        check: impl Fn(Session) -> F,
+    ) -> Result<T> {
+        // Build the short-lived client identity once per negotiation.
         let mut transport = quinn::TransportConfig::default();
         transport
             .keep_alive_interval(Some(Duration::from_secs(12)))
@@ -99,6 +164,37 @@ impl Session {
             .datagram_receive_buffer_size(Some(1024 * 1024))
             .datagram_send_buffer_size(1024 * 1024);
         let client = tls::quic_config(crypto(device)?, transport)?;
+        let attempt = |port| {
+            let client = client.clone();
+            let check = &check;
+            async move {
+                let session = Session::dial(device, port, client, &self.authenticated).await?;
+                self.proving(session.conn.rtt());
+                check(session).await
+            }
+        };
+        #[cfg(test)]
+        if let Some(addr) = super::stack::lab::ENDPOINT.get() {
+            return attempt(addr.port()).await;
+        }
+        self.first_ready(preferred, attempt).await
+    }
+}
+
+impl Session {
+    pub async fn connect(device: &Device) -> Result<Self> {
+        PortRace::default()
+            .connect(device, None, |s| async { Ok(s) })
+            .await
+    }
+    async fn dial(
+        device: &Device,
+        port: u16,
+        client: quinn::ClientConfig,
+        authenticated: &AtomicBool,
+    ) -> Result<Self> {
+        let started = std::time::Instant::now();
+        super::progress("h3", port, "start", started);
         let mut settings = EndpointConfig::default();
         settings.cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(20)));
         let udp = std::net::UdpSocket::bind("0.0.0.0:0")?;
@@ -118,6 +214,8 @@ impl Session {
                     }
                 )
             })?;
+        authenticated.store(true, Ordering::Relaxed);
+        super::progress("h3", port, "quic", started);
         let (mut driver, mut sender) = h3::client::builder()
             .enable_extended_connect(true)
             .enable_datagram(true)
@@ -145,6 +243,7 @@ impl Session {
             "WARP CONNECT-IP rejected ({})",
             status.as_u16()
         );
+        super::progress("h3", port, "accepted", started);
         let prefix = prefix(stream.id().into_inner())?;
         if crate::probe::diagnostic_enabled() {
             eprintln!(
@@ -187,5 +286,97 @@ impl Session {
                 return Ok(data.slice(self.prefix.len()..));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+    #[test]
+    fn proof_grace_is_bounded_and_cannot_be_renewed() {
+        let race = PortRace::default();
+        let start = tokio::time::Instant::now();
+        race.proving(Duration::from_secs(8));
+        let deadline = *race.proof_until.get().unwrap();
+        assert!(deadline >= start + MAX_PROOF_GRACE);
+        assert!(deadline <= tokio::time::Instant::now() + MAX_PROOF_GRACE);
+        race.proving(Duration::ZERO);
+        assert_eq!(race.proof_until.get(), Some(&deadline));
+
+        let fast = PortRace::default();
+        fast.proving(Duration::from_millis(15));
+        assert!(
+            *fast.proof_until.get().unwrap()
+                <= tokio::time::Instant::now() + Duration::from_millis(30)
+        );
+    }
+
+    #[test]
+    fn only_a_known_port_can_change_the_head_start() {
+        assert_eq!(ports(None), PORTS);
+        assert_eq!(ports(Some(1)), PORTS);
+        for port in PORTS {
+            let order = ports(Some(port));
+            assert_eq!(order[0], port);
+            let others: Vec<_> = PORTS.into_iter().filter(|p| *p != port).collect();
+            assert_eq!(&order[1..], others.as_slice());
+        }
+    }
+
+    #[tokio::test]
+    async fn first_authenticated_port_cannot_win_before_its_ip_check() {
+        let race = PortRace::default();
+        let checking = &AtomicBool::new(false);
+        let result = race.first_ready(None, |port| async move {
+            if port == PORTS[0] {
+                checking.store(true, Ordering::Relaxed);
+                std::future::pending::<()>().await;
+            }
+            assert!(checking.load(Ordering::Relaxed));
+            Ok(port)
+        });
+        let winner = tokio::time::timeout(Duration::from_secs(3), result)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(winner, PORTS[1]);
+    }
+
+    #[tokio::test]
+    async fn failed_data_check_keeps_backup_and_stops_after_verified_winner() {
+        let race = PortRace::default();
+        let calls = &std::sync::atomic::AtomicUsize::new(0);
+        let winner = race
+            .first_ready(Some(8443), |port| async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                ensure!(port != 8443, "control succeeded but no IP response");
+                Ok(port)
+            })
+            .await
+            .unwrap();
+        assert_eq!(winner, 443);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn successful_preferred_path_uses_only_one_attempt() {
+        let race = PortRace::default();
+        let winner = race
+            .first_ready(Some(1701), |port| async move {
+                assert_eq!(port, 1701);
+                Ok(port)
+            })
+            .await
+            .unwrap();
+        assert_eq!(winner, 1701);
+    }
+
+    #[test]
+    fn silent_and_progressing_ports_fit_the_cold_deadline() {
+        assert_eq!(launch_delay(0), Duration::ZERO);
+        assert!((1..PORTS.len()).all(|i| launch_delay(i - 1) < launch_delay(i)));
+        let last = launch_delay(PORTS.len() - 1);
+        assert_eq!(last, Duration::from_millis(2100));
+        assert!(last + CONNECT_GRACE + MAX_PROOF_GRACE < Duration::from_millis(3500));
     }
 }

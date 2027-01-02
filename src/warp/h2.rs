@@ -82,12 +82,15 @@ impl H2 {
         let addr = std::net::SocketAddr::from(([162, 159, 198, 2], 443));
         #[cfg(test)]
         let addr = super::stack::lab::ENDPOINT.get().copied().unwrap_or(addr);
+        let started = std::time::Instant::now();
+        super::progress("h2", addr.port(), "start", started);
         let socket = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             tokio::net::TcpStream::connect(addr),
         )
         .await
         .context("WARP HTTP/2 TCP timeout")??;
+        super::progress("h2", addr.port(), "tcp", started);
         socket.set_nodelay(true)?;
         let mut crypto = super::masque::crypto(device)?;
         crypto.alpn_protocols = vec![b"h2".to_vec()];
@@ -98,6 +101,7 @@ impl H2 {
             )
             .await
             .context("WARP HTTP/2 mTLS")?;
+        super::progress("h2", addr.port(), "tls", started);
         let (mut client, driver) = h2::client::Builder::new()
             .initial_window_size(1024 * 1024)
             .initial_connection_window_size(2 * 1024 * 1024)
@@ -121,6 +125,7 @@ impl H2 {
             "WARP HTTP/2 rejected ({})",
             response.status().as_u16()
         );
+        super::progress("h2", addr.port(), "accepted", started);
         let (outbound, pop) = mpsc::channel(512);
         let (push, inbound) = mpsc::channel(512);
         workers.0.push(tokio::spawn(async move {
