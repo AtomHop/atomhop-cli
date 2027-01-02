@@ -89,7 +89,7 @@ impl Session {
                 );
             }
         };
-        let crypto = tls::config(n.pin.map(tls::Pin::Certificate));
+        let crypto = tls::node_config(n.pin, n.skip_cert_verify);
         let mut tr = quinn::TransportConfig::default();
         // 1200 + 8 (Salamander) + 8 (UDP) + 40 (IPv6) fits the
         // 1280-byte link. A peer may send a 1280-byte Initial before

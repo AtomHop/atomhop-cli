@@ -307,7 +307,7 @@ impl Gateway {
         let raw: BoxIo = if let Some(opts) = n.reality.clone() {
             reality::connect(io, n, opts, read_direct).await?
         } else if n.tls {
-            let mut cfg = crate::tls::config(n.pin.map(crate::tls::Pin::Certificate));
+            let mut cfg = crate::tls::node_config(n.pin, n.skip_cert_verify);
             cfg.alpn_protocols = n.alpn.clone();
             let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
             Box::new(

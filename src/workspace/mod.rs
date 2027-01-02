@@ -44,6 +44,8 @@ pub struct Library {
     removed_v1: BTreeSet<(String, String)>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     removed_v2: BTreeSet<(String, String)>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    removed_v3: BTreeSet<(String, String)>,
     // An absent agent inherits. A present empty group is deliberately blocked.
     groups: BTreeMap<String, Vec<String>>,
     pub level: Level,
@@ -53,12 +55,13 @@ pub struct Library {
 impl Default for Library {
     fn default() -> Self {
         Self {
-            version: 3,
+            version: 4,
             salt: Uuid::new_v4().to_string(),
             servers: vec![],
             removed: BTreeSet::new(),
             removed_v1: BTreeSet::new(),
             removed_v2: BTreeSet::new(),
+            removed_v3: BTreeSet::new(),
             groups: BTreeMap::from([(SYSTEM.into(), vec![])]),
             level: Level::Balanced,
             warp: false,
@@ -67,7 +70,7 @@ impl Default for Library {
 }
 #[derive(Serialize, Default)]
 pub struct Report {
-    pub ignored_skip_verify: usize,
+    pub skip_cert_verify: usize,
     pub added: usize,
     pub duplicate: usize,
     pub changed: usize,
@@ -111,17 +114,20 @@ fn key(n: &Node, salt: &str) -> String {
     if n.tuning != Default::default() {
         v.as_array_mut().unwrap().push(json!(n.tuning));
     }
+    if n.skip_cert_verify {
+        v.as_array_mut().unwrap().push(json!("skip-cert-verify"));
+    }
     format!("{:x}", Sha256::digest(v.to_string()))
 }
 impl Library {
     pub fn open(state: &State) -> Result<Self> {
         if let Some(mut lib) = state.load_limit::<Self>(FILE, LIMIT)? {
             ensure!(
-                matches!(lib.version, 1..=3) && lib.groups.contains_key(SYSTEM),
+                matches!(lib.version, 1..=4) && lib.groups.contains_key(SYSTEM),
                 "Unsupported workspace"
             );
             lib.validate()?;
-            if lib.version < 3 {
+            if lib.version < 4 {
                 lib.migrate()?;
                 lib.validate()?;
             }
@@ -159,7 +165,7 @@ impl Library {
                 "Invalid saved group"
             );
         }
-        if self.version < 3 {
+        if self.version < 4 {
             for s in &self.servers {
                 let n = Node::previous(&serde_yaml_ng::to_value(&s.raw)?, self.version)?;
                 ensure!(s.key == key(&n, &self.salt), "Server identity mismatch");
@@ -173,8 +179,10 @@ impl Library {
     fn migrate(&mut self) -> Result<()> {
         if self.version == 1 {
             self.removed_v1.append(&mut self.removed);
-        } else {
+        } else if self.version == 2 {
             self.removed_v2.append(&mut self.removed);
+        } else {
+            self.removed_v3.append(&mut self.removed);
         }
         let mut known = HashMap::<String, usize>::new();
         let mut redirects = HashMap::new();
@@ -200,7 +208,7 @@ impl Library {
                 seen.insert(id.clone())
             });
         }
-        self.version = 3;
+        self.version = 4;
         Ok(())
     }
     pub fn save(&self, state: &State) -> Result<()> {
@@ -282,12 +290,16 @@ impl Library {
             let v2 = (!next.removed_v2.is_empty())
                 .then(|| prior_key(2))
                 .flatten();
+            let v3 = (!next.removed_v3.is_empty())
+                .then(|| prior_key(3))
+                .flatten();
             let key = key(&n, &self.salt);
             let tomb = (source.to_owned(), key.clone());
             if !restore
                 && (next.removed.contains(&tomb)
                     || v1.as_ref().is_some_and(|k| next.removed_v1.contains(k))
-                    || v2.as_ref().is_some_and(|k| next.removed_v2.contains(k)))
+                    || v2.as_ref().is_some_and(|k| next.removed_v2.contains(k))
+                    || v3.as_ref().is_some_and(|k| next.removed_v3.contains(k)))
             {
                 r.deleted += 1;
                 continue;
@@ -298,8 +310,11 @@ impl Library {
             if let Some(old) = v2 {
                 next.removed_v2.remove(&old);
             }
+            if let Some(old) = v3 {
+                next.removed_v3.remove(&old);
+            }
             next.removed.remove(&tomb);
-            r.ignored_skip_verify += usize::from(n.ignored_skip_verify);
+            r.skip_cert_verify += usize::from(n.skip_cert_verify);
             if let Some(idx) = known.get(&key) {
                 next.servers[*idx].sources.insert(source.into(), n.name);
                 r.duplicate += 1;
@@ -428,7 +443,7 @@ mod tests {
         let rows = b"proxies: [{name: real, type: anytls, server: a.test, port: 443, password: test, client-fingerprint: chrome, skip-cert-verify: true}, {name: notice, type: trojan, server: '::1', port: 443, password: test}]";
         let report = lib.merge_source(rows, "One", false, true).unwrap();
         assert_eq!(
-            (report.added, report.skipped, report.ignored_skip_verify),
+            (report.added, report.skipped, report.skip_cert_verify),
             (1, 1, 1)
         );
         let before = lib.snapshot();
@@ -552,7 +567,7 @@ mod tests {
         old.remove(&ids[2]).unwrap();
         old.save(state).unwrap();
         let mut lib = Library::open(state).unwrap();
-        assert_eq!(lib.version, 3);
+        assert_eq!(lib.version, 4);
         assert_eq!(lib.servers.len(), 1);
         assert_eq!(lib.servers[0].sources.len(), 2);
         assert_eq!(lib.groups[SYSTEM], [ids[0].clone()]);
@@ -573,6 +588,49 @@ mod tests {
         old.servers[0].key = "corrupt".into();
         old.save(state).unwrap();
         assert!(Library::open(state).is_err());
+    }
+
+    #[test]
+    fn v3_library_migrates_skip_cert_verify_identity_cleanly() {
+        let Scratch(ref state) = Scratch::new();
+        let mut old = Library {
+            version: 3,
+            ..Default::default()
+        };
+        let row = json!({"name":"demo","type":"trojan","server":"example.test","port":443,
+            "password":"secret","skip-cert-verify":true});
+        let id = Uuid::new_v4().to_string();
+        let parsed = Node::previous(&serde_yaml_ng::to_value(&row).unwrap(), 3).unwrap();
+        assert!(!parsed.skip_cert_verify);
+        old.servers.push(Server {
+            id: id.clone(),
+            key: key(&parsed, &old.salt),
+            raw: row.clone(),
+            sources: BTreeMap::from([("Source".into(), "demo".into())]),
+        });
+        old.set_group(SYSTEM, Some(vec![id.clone()])).unwrap();
+        old.save(state).unwrap();
+
+        let mut lib = Library::open(state).unwrap();
+        assert_eq!(lib.version, 4);
+        assert_eq!(lib.groups[SYSTEM], [id]);
+        let n = lib.nodes().unwrap().pop().unwrap();
+        assert!(n.skip_cert_verify);
+
+        let same = serde_json::to_vec(&json!({"proxies":[row]})).unwrap();
+        let dup = lib.merge(&same, "Source", false).unwrap();
+        assert_eq!((dup.duplicate, dup.skip_cert_verify), (1, 1));
+
+        let mut strict = row;
+        strict["skip-cert-verify"] = false.into();
+        let changed = lib
+            .merge(
+                &serde_json::to_vec(&json!({"proxies":[strict]})).unwrap(),
+                "Source",
+                false,
+            )
+            .unwrap();
+        assert_eq!((changed.changed, changed.added, changed.skip_cert_verify), (1, 1, 0));
     }
 
     #[test]

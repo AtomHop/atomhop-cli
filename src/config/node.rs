@@ -49,8 +49,8 @@ pub struct Node {
     pub tls: bool,
     pub sni: String,
     pub pin: Option<[u8; 32]>,
-    /// An importer warning only. Never an input to the TLS verifier.
-    pub ignored_skip_verify: bool,
+    /// Disables TLS certificate verification for ordinary TLS/QUIC nodes when no pin or REALITY is set.
+    pub skip_cert_verify: bool,
     pub alpn: Vec<Vec<u8>>,
     pub udp: bool,
     pub ws: Option<Ws>,
@@ -130,7 +130,7 @@ pub(super) const DISPLAY_FIELDS: &[&str] = &["custom-label", "description", "ico
 
 impl Node {
     pub fn parse(index: usize, v: &V) -> Result<Self> {
-        Self::parse_with_defaults(index, v, 3)
+        Self::parse_with_defaults(index, v, 4)
     }
     // Keep the defaults that generated each saved identity until it has been validated.
     pub(crate) fn previous(v: &V, version: u8) -> Result<Self> {
@@ -525,7 +525,7 @@ impl Node {
             tls,
             sni,
             pin,
-            ignored_skip_verify: skip_requested && pin.is_none() && reality.is_none(),
+            skip_cert_verify: version >= 4 && skip_requested && pin.is_none() && reality.is_none(),
             alpn,
             udp,
             ws,
@@ -689,5 +689,29 @@ mod tests {
         n["tls"] = false.into();
         let plain = Node::parse(1, &n).unwrap();
         assert!(!plain.tls && plain.alpn.is_empty());
+    }
+
+    #[test]
+    fn skip_cert_verify_respects_pin_reality_and_tls() {
+        let mut n = row("trojan");
+        assert!(!Node::parse(1, &n).unwrap().skip_cert_verify);
+        n["skip-cert-verify"] = true.into();
+        assert!(Node::parse(1, &n).unwrap().skip_cert_verify);
+        assert!(!Node::previous(&n, 3).unwrap().skip_cert_verify);
+        n["fingerprint"] = "00".repeat(32).into();
+        assert!(!Node::parse(1, &n).unwrap().skip_cert_verify);
+
+        let mut reality = row("vless");
+        reality["skip-cert-verify"] = true.into();
+        reality["reality-opts"] = serde_yaml_ng::from_str(
+            "{public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA, short-id: 01020304}",
+        )
+        .unwrap();
+        assert!(!Node::parse(1, &reality).unwrap().skip_cert_verify);
+
+        let mut plain = row("vless");
+        plain["tls"] = false.into();
+        plain["skip-cert-verify"] = true.into();
+        assert!(Node::parse(1, &plain).is_err());
     }
 }

@@ -85,6 +85,52 @@ impl ServerCertVerifier for Pin {
     }
 }
 
+#[derive(Debug)]
+struct SkipVerify;
+impl ServerCertVerifier for SkipVerify {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        msg: &[u8],
+        cert: &CertificateDer<'_>,
+        sig: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls12_signature(
+            msg,
+            cert,
+            sig,
+            &provider().signature_verification_algorithms,
+        )
+    }
+    fn verify_tls13_signature(
+        &self,
+        msg: &[u8],
+        cert: &CertificateDer<'_>,
+        sig: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(
+            msg,
+            cert,
+            sig,
+            &provider().signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 pub fn config(pin: Option<Pin>) -> ClientConfig {
     let b = ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
@@ -108,6 +154,21 @@ pub fn config(pin: Option<Pin>) -> ClientConfig {
         }
     }
 }
+pub fn node_config(pin: Option<[u8; 32]>, skip_cert_verify: bool) -> ClientConfig {
+    if let Some(hash) = pin {
+        return config(Some(Pin::Certificate(hash)));
+    }
+    if skip_cert_verify {
+        return ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .expect("TLS provider supports TLS 1.2 and 1.3")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(SkipVerify))
+            .with_no_client_auth();
+    }
+    config(None)
+}
+
 pub fn name(s: &str) -> Result<ServerName<'static>> {
     ServerName::try_from(s.to_owned()).context("invalid TLS server name")
 }
@@ -121,4 +182,67 @@ pub fn quic_config(
     let mut client = quinn::ClientConfig::new(Arc::new(tls));
     client.transport_config(Arc::new(transport));
     Ok(client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+
+    async fn handshake(
+        server_cfg: Arc<rustls::ServerConfig>,
+        client_cfg: ClientConfig,
+        sni: &str,
+    ) -> Result<()> {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+        let server = tokio::spawn(async move { acceptor.accept(server_io).await });
+        let client = connector.connect(name(sni)?, client_io).await;
+        let _ = server.await;
+        client?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn node_config_honors_skip_cert_verify_and_pin_precedence() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["selfsigned.test".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let pin: [u8; 32] = Sha256::digest(cert.der().as_ref()).into();
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+                )
+                .unwrap(),
+        );
+
+        assert!(
+            handshake(server_cfg.clone(), node_config(None, false), "selfsigned.test")
+                .await
+                .is_err()
+        );
+        assert!(
+            handshake(server_cfg.clone(), node_config(None, true), "other.test")
+                .await
+                .is_ok()
+        );
+        assert!(
+            handshake(server_cfg.clone(), node_config(Some(pin), true), "other.test")
+                .await
+                .is_ok()
+        );
+        assert!(
+            handshake(server_cfg, node_config(Some([0; 32]), true), "selfsigned.test")
+                .await
+                .is_err()
+        );
+    }
 }

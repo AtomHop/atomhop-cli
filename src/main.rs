@@ -152,9 +152,9 @@ async fn run(args: Cli) -> anyhow::Result<()> {
                         node.index
                     );
                 }
-                if node.ignored_skip_verify {
+                if node.skip_cert_verify {
                     eprintln!(
-                        "node={} skip-cert-verify ignored, a trusted server certificate is required",
+                        "node={} skip-cert-verify enabled, server certificate verification is disabled",
                         node.index
                     );
                 }

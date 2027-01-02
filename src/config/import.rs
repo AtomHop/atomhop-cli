@@ -168,7 +168,7 @@ pub fn summary(config: &Config) -> Value {
         .map(|n| json!({"name":n.name,"protocol":n.kind.label()}))
         .collect();
     json!({"schema":1,"nodes":nodes,"mixed_port":config.port,"warp_mode":config.warp,"capture":config.capture,"skipped":config.skipped.len(),"skip_reasons":config.skipped,
-        "ignored_skip_verify":config.nodes.iter().filter(|n| n.ignored_skip_verify).count()})
+        "skip_cert_verify":config.nodes.iter().filter(|n| n.skip_cert_verify).count()})
 }
 
 fn prepare(input: &[u8], opts: &Options) -> Result<(Value, Value)> {
@@ -351,11 +351,15 @@ mod tests {
 "#;
         let (profile, info) = prepare(data, &options(true)).unwrap();
         assert_eq!(info["skipped"], 2);
-        assert_eq!(info["ignored_skip_verify"], 3);
+        assert_eq!(info["skip_cert_verify"], 3);
         assert_eq!(profile["proxies"][0]["password"], "00013");
         let cfg = Config::parse(&serde_json::to_vec(&profile).unwrap()).unwrap();
         assert_eq!(cfg.nodes.len(), 4);
         assert!(cfg.nodes.iter().all(|n| n.tls && n.pin.is_none()));
+        assert!(cfg.nodes[0].skip_cert_verify);
+        assert!(!cfg.nodes[1].skip_cert_verify);
+        assert!(cfg.nodes[2].skip_cert_verify);
+        assert!(cfg.nodes[3].skip_cert_verify);
         assert_eq!(cfg.nodes[1].ws.as_ref().unwrap().path, "/ws");
         assert!(!info.to_string().contains("00013"));
         for host in [

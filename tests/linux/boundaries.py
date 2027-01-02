@@ -56,7 +56,7 @@ def suite(source, root):
 
     check(base, 0, b"valid=1 skipped=0")
     check({"proxies": [{**node, "client-fingerprint": "chrome",
-                        "skip-cert-verify": True}]}, 0, b"skip-cert-verify ignored")
+                        "skip-cert-verify": True}]}, 0, b"skip-cert-verify enabled")
     prefix = work / "local.yaml"
     for rules, code, message in [
         ("", 0, b"overwrite=0 ignored=0"),

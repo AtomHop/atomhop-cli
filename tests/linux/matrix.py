@@ -349,13 +349,19 @@ def stock_checks():
         if name in ("anytls", "hysteria2"):
             untrusted = dict(node)
             del untrusted["fingerprint"]
-            untrusted["skip-cert-verify"] = True
+            untrusted["skip-cert-verify"] = False
             check = work / "untrusted-peer.yaml"
             check.write_text(json.dumps({"proxies": [untrusted]}))
             count = tcp_arrivals.get(name, 0)
             failure = cli("probe", "-c", check, name, check=False)
             assert failure.returncode == 5 and "error=node_certificate" in failure.stderr, name
             assert tcp_arrivals.get(name, 0) == count, name
+            skipped = dict(untrusted)
+            skipped["skip-cert-verify"] = True
+            check.write_text(json.dumps({"proxies": [skipped]}))
+            allowed = cli("probe", "-c", check, name, check=False)
+            assert allowed.returncode == 5 and "error=target_tls" in allowed.stderr, name
+            assert tcp_arrivals.get(name, 0) > count, name
         for key in ("uuid", "password", "obfs-password"):
             assert node.get(key, "absent-key") not in result.stdout + result.stderr
         print("stock transport", name, "TCP reached, untrusted site rejected, DNS verified", flush=True)
